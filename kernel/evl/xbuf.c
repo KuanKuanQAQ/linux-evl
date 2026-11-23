@@ -78,6 +78,8 @@ struct xbuf_iend {
 	wait_queue_head_t wait;
 };
 
+struct evl_xbuf;
+
 struct xbuf_ring {
 	void *bufmem;		/* shared, contents are input */
 	unsigned int bufsz;	/* immutable after creation */
@@ -85,6 +87,7 @@ struct xbuf_ring {
 	struct xbuf_tend t;
 	struct xbuf_shared *sh;
 	struct xbuf_iend *ib;
+	struct evl_xbuf *owner;
 };
 
 struct evl_xbuf {
@@ -135,9 +138,26 @@ static int read_from_kernel(char *dst, struct xbuf_wdesc *src, size_t len)
 /* ================================================= trusted side */
 
 /* Trusted end locked. */
+static void xbuf_publish(struct evl_xbuf *xbuf)
+{
+	char buf[64];
+
+	if (!xbuf || !xbuf->element.export_id)
+		return;
+
+	scnprintf(buf, sizeof(buf), "%u %u %u %u\n",
+		READ_ONCE(xbuf->ibnd.t.fill),
+		xbuf->ibnd.bufsz,
+		READ_ONCE(xbuf->obnd.t.fill),
+		xbuf->obnd.bufsz);
+	evl_export_publish(&xbuf->element, EVL_XF_RINGS, buf);
+}
+
 static void tend_publish(struct xbuf_ring *ring)
 {
 	atomic_set_release(&ring->sh->fill, ring->t.fill);
+	if (ring->owner)
+		xbuf_publish(ring->owner);
 }
 
 /*
@@ -810,6 +830,8 @@ xbuf_factory_build(struct evl_factory *fac, const char __user *u_name,
 		goto fail_element;
 
 	evl_init_poll_head(&xbuf->poll_head);
+	xbuf->ibnd.owner = xbuf;
+	xbuf->obnd.owner = xbuf;
 
 	return &xbuf->element;
 
@@ -832,29 +854,19 @@ static void xbuf_factory_dispose(struct evl_element *e)
 	destroy_ring(&xbuf->obnd);
 	destroy_ring(&xbuf->ibnd);
 	evl_destroy_element(&xbuf->element);
-	kfree_rcu(xbuf, element.rcu);
+	kfree(xbuf);
+}
+
+static void xbuf_sample(struct evl_element *e)
+{
+	xbuf_publish(container_of(e, struct evl_xbuf, element));
 }
 
 static ssize_t rings_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_xbuf *xbuf;
-	ssize_t ret;
-
-	xbuf = evl_get_element_by_dev(dev, struct evl_xbuf);
-	if (xbuf == NULL)
-		return -EIO;
-
-	ret = snprintf(buf, PAGE_SIZE, "%u %u %u %u\n",
-		READ_ONCE(xbuf->ibnd.t.fill),
-		xbuf->ibnd.bufsz,
-		READ_ONCE(xbuf->obnd.t.fill),
-		xbuf->obnd.bufsz);
-
-	evl_put_element(&xbuf->element);
-
-	return ret;
+	return evl_host_show(dev, EVL_XF_RINGS, buf);
 }
 static DEVICE_ATTR_RO(rings);
 
@@ -869,6 +881,7 @@ struct evl_factory evl_xbuf_factory = {
 	.fops	=	&xbuf_fops,
 	.build =	xbuf_factory_build,
 	.dispose =	xbuf_factory_dispose,
+	.sample =	xbuf_sample,
 	.nrdev	=	CONFIG_EVL_NR_XBUFS,
 	.attrs	=	xbuf_groups,
 	.flags	=	EVL_FACTORY_CLONE,

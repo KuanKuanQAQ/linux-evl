@@ -100,6 +100,7 @@ int __init evl_net_init(void)
 		goto fail_proto;
 
 	sock_register(&evl_family_ops);
+	evl_net_publish_factory();
 
 	return 0;
 
@@ -178,43 +179,17 @@ static ssize_t vlans_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return evl_net_show_vlans(buf, PAGE_SIZE);
+	return evl_host_show(dev, EVL_XF_VLANS, buf);
 }
-
-static ssize_t vlans_store(struct device *dev,
-			struct device_attribute *attr,
-			const char *buf, size_t count)
-{
-	return evl_net_store_vlans(buf, count);
-}
-static DEVICE_ATTR_RW(vlans);
+static DEVICE_ATTR_RO(vlans);
 
 static ssize_t ipv4_solicit_timeout_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return sysfs_emit(buf, "%d\n", evl_net_ipv4_solicit_timeout);
+	return evl_host_show(dev, EVL_XF_SOLICIT, buf);
 }
-
-static ssize_t ipv4_solicit_timeout_store(struct device *dev,
-			struct device_attribute *attr,
-			const char *buf, size_t count)
-{
-	ssize_t ret;
-	long value;
-
-	ret = kstrtol(buf, 0, &value);
-	if (ret < 0)
-		return ret;
-
-	if (value <= 0)
-		return -EINVAL;
-
-	evl_net_ipv4_solicit_timeout = value;
-
-	return count;
-}
-static DEVICE_ATTR_RW(ipv4_solicit_timeout);
+static DEVICE_ATTR_RO(ipv4_solicit_timeout);
 
 static ssize_t ipv4_routes_show(struct device *dev,
 			struct device_attribute *attr,
@@ -225,17 +200,7 @@ static ssize_t ipv4_routes_show(struct device *dev,
 	return evl_net_ipv4_show_routes(net, buf);
 }
 
-static ssize_t ipv4_routes_store(struct device *dev,
-				struct device_attribute *attr,
-				const char *buf, size_t count)
-{
-	struct net *net = current->nsproxy->net_ns;
-
-	evl_net_ipv4_flush_routes(net);
-
-	return count;
-}
-static DEVICE_ATTR_RW(ipv4_routes);
+static DEVICE_ATTR_RO(ipv4_routes);
 
 static ssize_t ipv4_arp_show(struct device *dev,
 			struct device_attribute *attr,
@@ -246,17 +211,7 @@ static ssize_t ipv4_arp_show(struct device *dev,
 	return evl_net_show_arp(net, buf);
 }
 
-static ssize_t ipv4_arp_store(struct device *dev,
-			struct device_attribute *attr,
-			const char *buf, size_t count)
-{
-	struct net *net = current->nsproxy->net_ns;
-
-	evl_net_flush_arp(net, NULL);
-
-	return count;
-}
-static DEVICE_ATTR_RW(ipv4_arp);
+static DEVICE_ATTR_RO(ipv4_arp);
 
 static struct attribute *net_attrs[] = {
 	&dev_attr_vlans.attr,
@@ -266,6 +221,16 @@ static struct attribute *net_attrs[] = {
 	NULL,
 };
 ATTRIBUTE_GROUPS(net);
+
+void evl_net_publish_factory(void)
+{
+	char buf[EVL_EXPORT_TEXT];
+
+	evl_net_show_vlans(buf, sizeof(buf));
+	evl_factory_publish(&evl_net_factory, EVL_XF_VLANS, buf);
+	scnprintf(buf, sizeof(buf), "%d\n", evl_net_ipv4_solicit_timeout);
+	evl_factory_publish(&evl_net_factory, EVL_XF_SOLICIT, buf);
+}
 
 struct evl_factory evl_net_factory = {
 	.name	=	"net",

@@ -48,9 +48,15 @@ static inline int evl_is_stopped(void)
 	return get_evl_state() == EVL_STATE_STOPPED;
 }
 
+void evl_publish_runstate(void);
+void evl_control_publish_factory(void);
+int evl_control_start(void);
+int evl_control_stop(void);
+
 static inline void set_evl_state(enum evl_run_states state)
 {
 	atomic_set(&evl_runstate, state);
+	evl_publish_runstate();
 }
 
 void evl_add_state_chain(struct notifier_block *nb);

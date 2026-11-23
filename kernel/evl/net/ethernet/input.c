@@ -13,6 +13,7 @@
 #include <evl/net/device.h>
 #include <evl/net/ipv4.h>
 #include <evl/net/timestamping.h>
+#include <evl/net.h>
 
 static DECLARE_BITMAP(vlan_map, VLAN_N_VID);
 
@@ -251,6 +252,7 @@ ssize_t evl_net_store_vlans(const char *buf, size_t len)
 	 */
 	bitmap_copy(vlan_map, new_map, VLAN_N_VID);
 	bitmap_free(new_map);
+	evl_net_publish_factory();
 
 	return len;
 }

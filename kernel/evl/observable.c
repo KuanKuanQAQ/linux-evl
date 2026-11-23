@@ -1152,7 +1152,7 @@ static void observable_factory_dispose(struct evl_element *e)
 	evl_destroy_wait(&observable->oob_wait);
 	evl_remove_ns(&evl_core_ns, e, observable);
 	evl_destroy_element(&observable->element);
-	kfree_rcu(observable, element.rcu);
+	kfree(observable);
 }
 
 struct evl_factory evl_observable_factory = {

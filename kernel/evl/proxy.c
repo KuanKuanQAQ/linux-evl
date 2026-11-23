@@ -856,7 +856,7 @@ static void proxy_factory_dispose(struct evl_element *e)
 
 	evl_destroy_element(&proxy->element);
 
-	kfree_rcu(proxy, element.rcu);
+	kfree(proxy);
 }
 
 struct evl_factory evl_proxy_factory = {

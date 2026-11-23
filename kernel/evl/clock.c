@@ -956,74 +956,34 @@ static void clock_factory_dispose(struct evl_element *e)
 	destroy_clock(clock);
 }
 
+static void evl_clock_publish(struct evl_clock *clock)
+{
+	char buf[96];
+
+	scnprintf(buf, sizeof(buf), "%Ldi %Ldk %Ldu\n",
+		ktime_to_ns(evl_get_clock_gravity(clock, irq)),
+		ktime_to_ns(evl_get_clock_gravity(clock, kernel)),
+		ktime_to_ns(evl_get_clock_gravity(clock, user)));
+	evl_export_publish(&clock->element, EVL_XF_GRAVITY, buf);
+}
+
+static void clock_sample(struct evl_element *e)
+{
+	evl_clock_publish(container_of(e, struct evl_clock, element));
+}
+
 static ssize_t gravity_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_clock *clock;
-	ssize_t ret;
-
-	clock = evl_get_element_by_dev(dev, struct evl_clock);
-	ret = snprintf(buf, PAGE_SIZE, "%Ldi %Ldk %Ldu\n",
-		ktime_to_ns(evl_get_clock_gravity(clock, irq)),
-		ktime_to_ns(evl_get_clock_gravity(clock, kernel)),
-		ktime_to_ns(evl_get_clock_gravity(clock, user)));
-	evl_put_element(&clock->element);
-
-	return ret;
+	return evl_host_show(dev, EVL_XF_GRAVITY, buf);
 }
 
 static ssize_t gravity_store(struct device *dev,
 			struct device_attribute *attr,
 			const char *buf, size_t count)
 {
-	struct evl_clock_gravity gravity;
-	struct evl_clock *clock;
-	char *dups, *args, *p;
-	ssize_t ret;
-	long ns;
-
-	if (!*buf)
-		return 0;
-
-	/* doc 30: the gravity shifts every EVL timer. */
-	if (!evl_may_control())
-		return -EPERM;
-
-	dups = args = kstrdup(buf, GFP_KERNEL);
-
-	clock = evl_get_element_by_dev(dev, struct evl_clock);
-
-	gravity = clock->gravity;
-
-	while ((p = lkl_evl_strsep(&args, " \t:/,")) != NULL) {
-		if (*p == '\0')
-			continue;
-		ns = lkl_evl_simple_strtol(p, &p, 10);
-		switch (*p) {
-		case 'i':
-			gravity.irq = ns;
-			break;
-		case 'k':
-			gravity.kernel = ns;
-			break;
-		case 'u':
-		case '\0':
-			gravity.user = ns;
-			break;
-		default:
-			ret = -EINVAL;
-			goto out;
-		}
-	}
-
-	ret = evl_set_clock_gravity(clock, &gravity) ?: count;
-out:
-	evl_put_element(&clock->element);
-
-	kfree(dups);
-
-	return ret;
+	return -EROFS;
 }
 
 static DEVICE_ATTR_RW(gravity);
@@ -1040,12 +1000,14 @@ struct evl_factory evl_clock_factory = {
 	.nrdev	=	CONFIG_EVL_NR_CLOCKS,
 	.attrs	=	clock_groups,
 	.dispose =	clock_factory_dispose,
+	.sample =	clock_sample,
 };
 
 static int set_coreclk_gravity(struct evl_clock *clock,
 			const struct evl_clock_gravity *p)
 {
 	clock->gravity = *p;
+	evl_clock_publish(clock);
 
 	return 0;
 }

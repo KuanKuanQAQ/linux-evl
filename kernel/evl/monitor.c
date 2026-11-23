@@ -951,7 +951,7 @@ static long __monitor_ioctl(struct evl_monitor *mon, unsigned int f_flags,
 	case EVL_MONIOC_BIND:
 		bind.type = mon->type;
 		bind.protocol = mon->protocol;
-		bind.eids.minor = mon->element.minor;
+		bind.eids.minor = mon->element.slot;
 		bind.eids.sstate_offset = evl_shared_offset(mon->sstate);
 		bind.eids.fundle = fundle_of(mon);
 		u_bind = (typeof(u_bind))arg;
@@ -1413,77 +1413,20 @@ static void monitor_factory_dispose(struct evl_element *e)
 
 	evl_free_chunk(&evl_shared_heap, mon->sstate);
 	evl_destroy_element(&mon->element);
-	kfree_rcu(mon, element.rcu);
+	kfree(mon);
 }
 
-static ssize_t state_show(struct device *dev,
-			struct device_attribute *attr,
-			char *buf)
-{
-	struct __evl_monitor_sstate *sstate;
-	struct evl_thread *owner = NULL;
-	struct evl_monitor *mon;
-	ssize_t ret = 0;
-	fundle_t fun;
-
-	mon = evl_get_element_by_dev(dev, struct evl_monitor);
-	if (mon == NULL)
-		return -EIO;
-
-	sstate = mon->sstate;
-
-	if (mon->type == EVL_MONITOR_EVENT) {
-		switch (mon->protocol) {
-		case EVL_EVENT_MASK:
-			ret = snprintf(buf, PAGE_SIZE, "%#x\n",
-			       atomic_read(__ATOMIC32(&sstate->u.event.value)));
-			break;
-		case EVL_EVENT_COUNT:
-			ret = snprintf(buf, PAGE_SIZE, "%d\n",
-			       atomic_read(__ATOMIC32(&sstate->u.event.value)));
-			break;
-		case EVL_EVENT_GATED:
-			ret = snprintf(buf, PAGE_SIZE, "%#x\n",	sstate->flags.all);
-			break;
-		}
-	} else {
-		fun = atomic_read(__ATOMIC32(&sstate->u.gate.owner));
-		if (fun != EVL_NO_HANDLE) {
-			owner = evl_lookup_ns_any(&evl_core_ns,	fun, thread);
-			if (!owner)
-				goto no_owner;
-			ret = snprintf(buf, PAGE_SIZE, "%s(%d) %u %u\n",
-				evl_element_name(&owner->element),
-				evl_get_inband_pid(owner),
-				sstate->u.gate.ceiling,
-				sstate->u.gate.recursive ? sstate->u.gate.nesting : 1);
-			evl_put_element(&owner->element);
-		} else {
-		no_owner:
-			ret = snprintf(buf, PAGE_SIZE, "-1 %u 0\n",
-				sstate->u.gate.ceiling);
-		}
-	}
-
-	evl_put_element(&mon->element);
-
-	return ret;
-}
-static DEVICE_ATTR_RO(state);
-
-static struct attribute *monitor_attrs[] = {
-	&dev_attr_state.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(monitor);
-
+/*
+ * monitor/<name>/state includes the lock owner's name and pid. That
+ * identifier is not approved for the host, so the attribute is not
+ * registered. Publishing a forged "no owner" line would be worse.
+ */
 struct evl_factory evl_monitor_factory = {
 	.name	=	EVL_MONITOR_DEV,
 	.fops	=	&monitor_fops,
 	.build =	monitor_factory_build,
 	.dispose =	monitor_factory_dispose,
 	.nrdev	=	CONFIG_EVL_NR_MONITORS,
-	.attrs	=	monitor_groups,
 	.flags	=	EVL_FACTORY_CLONE,
 };
 

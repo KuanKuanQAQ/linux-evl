@@ -3,7 +3,10 @@ obj-$(CONFIG_EVL) += evl.o sched/ lib/ net/
 evl-y :=		\
 	clock.o		\
 	control.o	\
-	factory.o	\
+	factory_core.o	\
+	factory_boot.o	\
+	factory_lkl.o	\
+	factory_linux.o	\
 	file.o		\
 	inband_notify.o	\
 	init.o		\

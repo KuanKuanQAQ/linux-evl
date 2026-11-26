@@ -17,64 +17,85 @@
 
 static DEFINE_PER_CPU(struct clock_proxy_device *, proxy_device);
 
+/* The clockevent callbacks run on the owner CPU with in-band IRQs off. */
+static int inband_timer_gate(ktime_t expires)
+{
+	struct evl_rq *rq = this_evl_rq();
+	struct evl_timer *timer = &rq->inband_timer;
+	unsigned long flags;
+
+	if (unlikely(expires < 0))
+		return -ETIME;
+
+	/*
+	 * Publish the deadline and claim the first check in one operation.
+	 * An OOB interrupt may complete a check at any point in this path.
+	 * Only the caller replacing DISARMED needs to touch the timer queue.
+	 */
+	if (atomic64_xchg(&rq->inband_expires, expires) != EVL_INBAND_TIMER_DISARMED)
+		return 0;
+
+	raw_spin_lock_irqsave(&timer->base->lock, flags);
+	evl_queue_inband_check(timer, evl_read_clock(timer->clock));
+	trace_evl_timer_start(timer, evl_tdate(timer), EVL_INFINITE);
+	evl_program_local_tick(timer->clock);
+	raw_spin_unlock_irqrestore(&timer->base->lock, flags);
+	return 0;
+}
+
 static int proxy_set_next_ktime(ktime_t expires,
 				struct clock_event_device *proxy_dev)
 {
-	struct evl_rq *rq;
-	unsigned long flags;
-	ktime_t delta;
+	return inband_timer_gate(expires);
+}
 
-	/*
-	 * Negative delta have been observed. evl_start_timer()
-	 * will trigger an immediate shot in such an event.
-	 *
-	 * Note: in-band tick events are programmed on the
-	 * CLOCK_MONOTONIC timeline, so ktime_get() applies here.
-	 */
-	delta = ktime_sub(expires, ktime_get());
+static int proxy_set_next_event(unsigned long delay,
+				struct clock_event_device *proxy_dev)
+{
+	ktime_t expires;
 
-	flags = hard_local_irq_save(); /* Prevent CPU migration. */
-	rq = this_evl_rq();
-	evl_start_timer(&rq->inband_timer,
-			evl_abs_timeout(&rq->inband_timer, delta),
-			EVL_INFINITE);
-	hard_local_irq_restore(flags);
+	expires = ktime_add_ns(ktime_get(),
+			clockevent_delta2ns(delay, proxy_dev)); //这里调用了linux的函数，但是不需要修改，因为这个函数是不可信域的函数，inband_timer_gate才是进入可信域的函数
 
-	return 0;
+	return inband_timer_gate(expires);
 }
 
 static int proxy_set_oneshot_stopped(struct clock_event_device *proxy_dev)
 {
-	struct clock_event_device *real_dev;
-	struct clock_proxy_device *dev;
-	unsigned long flags;
-	struct evl_rq *rq;
+	return inband_timer_gate(KTIME_MAX);
+}
 
-	dev = container_of(proxy_dev, struct clock_proxy_device, proxy_device);
-
-	/*
-	 * In-band wants to disable the clock hardware on entering a
-	 * tickless state, so we have to stop our in-band tick
-	 * emulation. Propagate the request for shutting down the
-	 * hardware to the real device only if we have no outstanding
-	 * OOB timers. CAUTION: the in-band timer is counted when
-	 * assessing the RQ_IDLE condition, so we need to stop it
-	 * prior to testing the latter.
-	 */
-	flags = hard_local_irq_save();
-
-	rq = this_evl_rq();
-	evl_stop_timer(&rq->inband_timer);
-	rq->local_flags |= RQ_TSTOPPED;
-
-	if (rq->local_flags & RQ_IDLE) {
-		real_dev = dev->real_device;
-		real_dev->set_state_oneshot_stopped(real_dev);
-	}
-
-	hard_local_irq_restore(flags);
-
+static int proxy_set_oneshot(struct clock_event_device *proxy_dev)
+{
 	return 0;
+}
+
+static int proxy_set_periodic(struct clock_event_device *proxy_dev)
+{
+	return 0;
+}
+
+static int proxy_set_shutdown(struct clock_event_device *proxy_dev)
+{
+	return 0;
+}
+
+static void proxy_suspend(struct clock_event_device *proxy_dev)
+{
+}
+
+static void proxy_resume(struct clock_event_device *proxy_dev)
+{
+}
+
+static int proxy_tick_resume(struct clock_event_device *proxy_dev)
+{
+	return 0;
+}
+
+static void proxy_unexpected_broadcast(const struct cpumask *mask)
+{
+	pr_warn_once("EVL: unexpected tick broadcast on a proxy device\n"); //这个也不重要，反正是在可信域外的函数
 }
 
 #ifdef CONFIG_SMP
@@ -94,10 +115,32 @@ static void setup_proxy(struct clock_proxy_device *dev)
 
 	dev->handle_oob_event = evl_core_tick;
 	proxy_dev->features |= CLOCK_EVT_FEAT_KTIME;
+	proxy_dev->features &= ~CLOCK_EVT_FEAT_PERIODIC;
+	proxy_dev->set_state_periodic = proxy_set_periodic;
 	proxy_dev->set_next_ktime = proxy_set_next_ktime;
+	if (proxy_dev->set_next_event)
+		proxy_dev->set_next_event = proxy_set_next_event;
+	if (proxy_dev->set_state_oneshot)
+		proxy_dev->set_state_oneshot = proxy_set_oneshot;
+	/*
+	 * Keep Linux's oneshot state transitions on the proxy device:
+	 * proxy_set_oneshot() reports success without changing the shared
+	 * hardware device. Linux's stopped intent is tracked by inband_expires.
+	 */
 	if (proxy_dev->set_state_oneshot_stopped)
 		proxy_dev->set_state_oneshot_stopped = proxy_set_oneshot_stopped;
+	if (proxy_dev->set_state_shutdown)
+		proxy_dev->set_state_shutdown = proxy_set_shutdown;
+	if (proxy_dev->suspend)
+		proxy_dev->suspend = proxy_suspend;
+	if (proxy_dev->resume)
+		proxy_dev->resume = proxy_resume;
+	if (proxy_dev->tick_resume)
+		proxy_dev->tick_resume = proxy_tick_resume;
+	if (proxy_dev->broadcast)
+		proxy_dev->broadcast = proxy_unexpected_broadcast;
 
+	atomic64_set(&this_evl_rq()->inband_expires, EVL_INBAND_TIMER_DISARMED);
 	__this_cpu_write(proxy_device, dev);
 }
 
@@ -144,8 +187,34 @@ static inline void free_timer_ipi(void)
 }
 #endif	/* !CONFIG_SMP */
 
+/*
+ * 每次 EVL 接管后，在时钟设备所属 CPU 上恢复硬件的 oneshot 模式。
+ * Linux 将真实设备标记为 RESERVED 时可能已屏蔽其中断，而代理的
+ * oneshot 回调只更新 Linux 侧的逻辑状态。这里直接调用真实驱动，
+ * 保留 RESERVED 标记，再按 EVL 队列重新编程接管期间排入的定时事件。
+ */
+static void activate_oneshot_tick(void *arg)
+{
+	struct evl_timerbase *base = evl_this_cpu_timers(&evl_mono_clock);
+	struct clock_event_device *real_dev = __this_cpu_read(proxy_device)->real_device;
+	atomic_t *error = arg;
+	unsigned long flags;
+	int ret = 0;
+
+	raw_spin_lock_irqsave(&base->lock, flags);
+	if (real_dev->set_state_oneshot)
+		ret = real_dev->set_state_oneshot(real_dev);
+	if (!ret)
+		evl_program_local_tick(&evl_mono_clock);
+	raw_spin_unlock_irqrestore(&base->lock, flags);
+
+	if (ret)
+		atomic_cmpxchg(error, 0, ret);
+}
+
 int evl_enable_tick(void)
 {
+	atomic_t error = ATOMIC_INIT(0);
 	int ret;
 
 	ret = request_timer_ipi();
@@ -166,6 +235,13 @@ int evl_enable_tick(void)
 	ret = tick_install_proxy(setup_proxy, &evl_oob_cpus);
 	if (ret)
 		goto fail_proxy;
+
+	on_each_cpu_mask(&evl_oob_cpus, activate_oneshot_tick, &error, true); // #TODO: 这里还存在问题，因为其调用的Linux的on_each_cpu_cond_mask，而当前LKL是单CPU模型，无法承接该函数，需要等将来将LKL换成多CPU模型后再修改
+	ret = atomic_read(&error);
+	if (ret) {
+		evl_disable_tick();
+		return ret;
+	}
 
 	return 0;
 
@@ -243,7 +319,7 @@ void evl_program_proxy_tick(struct evl_clock *clock)
 	 * __evl_schedule()), or a timer with an earlier timeout date
 	 * is scheduled, whichever comes first.
 	 */
-	this_rq->local_flags &= ~(RQ_TDEFER|RQ_IDLE|RQ_TSTOPPED);
+	this_rq->local_flags &= ~(RQ_TDEFER|RQ_IDLE);
 	timer = container_of(tn, struct evl_timer, node);
 	if (timer == &this_rq->inband_timer) {
 		if (evl_need_resched(this_rq) ||
@@ -256,7 +332,7 @@ void evl_program_proxy_tick(struct evl_clock *clock)
 		}
 	}
 
-	base->heading_tnode = tn;
+	base->heading_tnode = &timer->node;
 	t = evl_tdate(timer);
 	delta = ktime_to_ns(ktime_sub(t, evl_read_clock(clock)));
 

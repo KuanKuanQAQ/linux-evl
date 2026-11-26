@@ -17,6 +17,18 @@
 
 struct evl_rq;
 
+/* Linux clockevents deadlines are nonnegative, including KTIME_MAX. */
+#define EVL_INBAND_TIMER_DISARMED	(-1LL)
+
+/* Timer base locked, hard IRQs off. */
+static inline void evl_queue_inband_check(struct evl_timer *timer, ktime_t now)
+{
+	evl_tdate(timer) = ktime_add_us(now, CONFIG_EVL_INBAND_TIMER_INTERVAL_US);
+	timer->status &= ~EVL_TIMER_FIRED;
+	timer->status |= EVL_TIMER_RUNNING;
+	evl_enqueue_timer(timer, &timer->base->q);
+}
+
 static inline void evl_program_local_tick(struct evl_clock *clock)
 {
 	struct evl_clock *master = clock->master;

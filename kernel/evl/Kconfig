@@ -41,6 +41,16 @@ config EVL_SCHED_TP_NR_PART
 config EVL_TIMER_SCALABLE
 	bool
 
+config EVL_INBAND_TIMER_INTERVAL_US
+	int "In-band timer check interval (microseconds)"
+	range 1 2147483647
+	default 1000
+	help
+	  While Linux has an outstanding tick request, EVL checks its
+	  latest deadline at this interval. A longer interval reduces
+	  hardware interrupts but can delay in-band timer delivery.
+	  Out-of-band scheduling may defer a check further.
+
 config EVL_LKL
 	bool "Statically embed the complete LKL kernel"
 	depends on X86_64 && CC_IS_GCC && !LTO_CLANG && !CFI

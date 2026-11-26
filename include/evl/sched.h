@@ -53,10 +53,6 @@
  * know whether we may allow inband to enter the CPU idle state.
  */
 #define RQ_IDLE		0x00001000
-/*
- * Hardware timer is stopped.
- */
-#define RQ_TSTOPPED	0x00000800
 
 struct evl_sched_fifo {
 	struct evl_sched_queue runnable;
@@ -94,6 +90,7 @@ struct evl_rq {
 	struct cpumask resched_cpus;
 #endif
 	struct evl_timer inband_timer;
+	atomic64_t inband_expires;  // 此处用inband_expires∈[0，KTIME_MAX - 1]表示armed = 1；inband_expires = EVL_INBAND_TIMER_DISARMED表示armed = 0
 	struct evl_timer rrbtimer;
 #ifdef CONFIG_EVL_WATCHDOG
 	struct evl_timer wdtimer;

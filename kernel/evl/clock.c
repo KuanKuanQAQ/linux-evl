@@ -281,6 +281,23 @@ static inline bool timer_needs_enqueuing(struct evl_timer *timer)
 			EVL_TIMER_RUNNING);
 }
 
+/* The local OOB tick has already dequeued the check under the base lock. */
+static void check_inband_timer(struct evl_rq *rq, ktime_t now)
+{
+	ktime_t expires = atomic64_read(&rq->inband_expires);
+
+	if (expires != KTIME_MAX) {
+		if (expires > now) {
+			evl_queue_inband_check(&rq->inband_timer, now);
+			return;
+		}
+		rq->local_flags |= RQ_TPROXY;
+	}
+
+	rq->inband_timer.status &= ~EVL_TIMER_RUNNING;
+	atomic64_set(&rq->inband_expires, EVL_INBAND_TIMER_DISARMED);
+}
+
 /* hard irqs off */
 static void do_clock_tick(struct evl_clock *clock, struct evl_timerbase *tmb)
 {
@@ -321,7 +338,7 @@ static void do_clock_tick(struct evl_clock *clock, struct evl_timerbase *tmb)
 		 * of the core tick interrupt.
 		 */
 		if (unlikely(timer == &rq->inband_timer)) {
-			rq->local_flags |= RQ_TPROXY;
+			check_inband_timer(rq, now);
 			continue;
 		}
 
@@ -1092,12 +1109,20 @@ static ktime_t read_mono_clock(struct evl_clock *clock)
 
 static ktime_t read_mono_raw_clock(struct evl_clock *clock)
 {
+#ifdef CONFIG_EVL_LKL_CLOCK
+	return ns_to_ktime(lkl_ktime_get_raw_fast_ns());
+#else
 	return ns_to_ktime(ktime_get_raw_fast_ns());
+#endif
 }
 
 static ktime_t read_realtime_clock(struct evl_clock *clock)
 {
+#ifdef CONFIG_EVL_LKL_CLOCK
+	return ns_to_ktime(lkl_ktime_get_real_fast_ns());
+#else
 	return ns_to_ktime(ktime_get_real_fast_ns());
+#endif
 }
 
 static void adjust_realtime_clock(struct evl_clock *clock)

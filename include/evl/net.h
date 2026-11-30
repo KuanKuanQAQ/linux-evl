@@ -19,6 +19,8 @@ int evl_net_init(void);
 
 void evl_net_cleanup(void);
 
+void evl_net_publish_factory(void);
+
 extern const struct net_proto_family evl_family_ops;
 
 extern struct proto evl_af_oob_proto;

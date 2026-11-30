@@ -8,6 +8,7 @@
 #include <linux/mm.h>
 #include <linux/sched/isolation.h>
 #include <linux/bitmap.h>
+#include <linux/cpumask.h>
 #include <evl/memory.h>
 #include <evl/factory.h>
 #include <evl/tick.h>
@@ -466,31 +467,34 @@ static const char *state_labels[] = {
 	[EVL_STATE_WARMUP] = "warmup",
 };
 
+void evl_publish_runstate(void)
+{
+	int st = atomic_read(&evl_runstate);
+	char buf[32];
+
+	if (st < 0 || st >= ARRAY_SIZE(state_labels) || !state_labels[st])
+		return;
+
+	scnprintf(buf, sizeof(buf), "%s\n", state_labels[st]);
+	evl_factory_publish(&evl_control_factory, EVL_XF_STATE, buf);
+}
+
 static ssize_t state_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	int st = atomic_read(&evl_runstate);
-
-	return snprintf(buf, PAGE_SIZE, "%s\n", state_labels[st]);
+	return evl_host_show(dev, EVL_XF_STATE, buf);
 }
 
 static ssize_t state_store(struct device *dev,
 			struct device_attribute *attr,
 			const char *buf, size_t count)
 {
-	size_t len = count;
-
-	if (len && buf[len - 1] == '\n')
-		len--;
-
-	if (!lkl_evl_strncmp(buf, "start", len))
-		return start_services() ?: count;
-
-	if (!lkl_evl_strncmp(buf, "stop", len))
-		return stop_services() ?: count;
-
-	return -EINVAL;
+	/*
+	 * Host writes do not enter Z. Start and stop stay on the
+	 * trusted lifecycle entry, separate from PREPARING/SEALED.
+	 */
+	return -EROFS;
 }
 static DEVICE_ATTR_RW(state);
 
@@ -498,7 +502,7 @@ static ssize_t abi_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d\n", EVL_ABI_LEVEL);
+	return evl_host_show(dev, EVL_XF_ABI, buf);
 }
 static DEVICE_ATTR_RO(abi);
 
@@ -506,8 +510,7 @@ static ssize_t cpus_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return scnprintf(buf, PAGE_SIZE, "%*pbl\n",
-			cpumask_pr_args(&evl_oob_cpus));
+	return evl_host_show(dev, EVL_XF_CPUS, buf);
 }
 static DEVICE_ATTR_RO(cpus);
 
@@ -517,35 +520,14 @@ static ssize_t quota_period_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%Lu\n",
-			ktime_to_ns(evl_get_quota_period()));
+	return evl_host_show(dev, EVL_XF_QUOTA, buf);
 }
 
 static ssize_t quota_period_store(struct device *dev,
 			struct device_attribute *attr,
 			const char *buf, size_t count)
 {
-	unsigned long long period;
-	int ret;
-
-	/* doc 30: only EVL threads may change the quota period. */
-	if (!evl_may_control())
-		return -EPERM;
-
-	ret = kstrtoull(buf, 10, &period);
-	if (ret < 0)
-		return -EINVAL;
-
-	/*
-	 * If the quota period is shorter than the monotonic clock
-	 * gravity for user-targeted timers, assume PEBKAC.
-	 */
-	if (period < evl_get_clock_gravity(&evl_mono_clock, user))
-		return -EINVAL;
-
-	evl_set_quota_period(ns_to_ktime(period));
-
-	return count;
+	return -EROFS;
 }
 static DEVICE_ATTR_RW(quota_period);
 
@@ -557,7 +539,7 @@ static ssize_t tp_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "%d\n", CONFIG_EVL_SCHED_TP_NR_PART);
+	return evl_host_show(dev, EVL_XF_TP, buf);
 }
 static DEVICE_ATTR_RO(tp);
 
@@ -576,6 +558,44 @@ static struct attribute *control_attrs[] = {
 	NULL,
 };
 ATTRIBUTE_GROUPS(control);
+
+int evl_control_start(void)
+{
+	return start_services();
+}
+EXPORT_SYMBOL_GPL(evl_control_start);
+
+int evl_control_stop(void)
+{
+	return stop_services();
+}
+EXPORT_SYMBOL_GPL(evl_control_stop);
+
+#ifdef CONFIG_EVL_SCHED_QUOTA
+extern ktime_t evl_get_quota_period(void);
+#endif
+
+void evl_control_publish_factory(void)
+{
+	char buf[EVL_EXPORT_TEXT];
+
+	scnprintf(buf, sizeof(buf), "%d\n", EVL_ABI_LEVEL);
+	evl_factory_publish(&evl_control_factory, EVL_XF_ABI, buf);
+
+	scnprintf(buf, sizeof(buf), "%*pbl\n", cpumask_pr_args(&evl_oob_cpus));
+	evl_factory_publish(&evl_control_factory, EVL_XF_CPUS, buf);
+
+#ifdef CONFIG_EVL_SCHED_TP
+	scnprintf(buf, sizeof(buf), "%d\n", CONFIG_EVL_SCHED_TP_NR_PART);
+	evl_factory_publish(&evl_control_factory, EVL_XF_TP, buf);
+#endif
+#ifdef CONFIG_EVL_SCHED_QUOTA
+	scnprintf(buf, sizeof(buf), "%Lu\n",
+		ktime_to_ns(evl_get_quota_period()));
+	evl_factory_publish(&evl_control_factory, EVL_XF_QUOTA, buf);
+#endif
+	evl_publish_runstate();
+}
 
 struct evl_factory evl_control_factory = {
 	.name	=	"control",

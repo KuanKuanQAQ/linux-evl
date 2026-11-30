@@ -8,6 +8,7 @@
 #include <linux/bitmap.h>
 #include <asm/div64.h>
 #include <evl/sched.h>
+#include <evl/control.h>
 #include <evl/memory.h>
 #include <evl/lkl.h>
 #include <uapi/evl/sched-abi.h>
@@ -819,6 +820,7 @@ static void __reset_refill_timer(void *arg)
 void evl_set_quota_period(ktime_t period)
 {
 	WRITE_ONCE(quota_period, period);
+	evl_control_publish_factory();
 
 	/*
 	 * Writing to the base period variable resets the refill timer

@@ -22,12 +22,6 @@
 #include <evl/namespace.h>
 #include <uapi/evl/factory-abi.h>
 
-#define element_of(__filp, __type)					\
-	({								\
-		struct evl_file_binding *__fbind = (__filp)->private_data; \
-		container_of(__fbind->element, __type, element);	\
-	})
-
 #define fundle_of(__obj)	((__obj)->element.ns_node.fundle)
 
 struct evl_element;
@@ -36,6 +30,26 @@ struct evl_element;
 #define EVL_FACTORY_SINGLE	BIT(1)
 
 #define EVL_DEVHASH_BITS	8
+
+struct evl_factory_z;
+
+/* Per-export snapshot slots. Meaning depends on the factory. */
+#define EVL_XF_STATE		0
+#define EVL_XF_ABI		1
+#define EVL_XF_CPUS		2
+#define EVL_XF_QUOTA		3
+#define EVL_XF_TP		4
+#define EVL_XF_GRAVITY		0
+#define EVL_XF_SCHED		1
+#define EVL_XF_TIMEOUT		2
+#define EVL_XF_STATS		3
+#define EVL_XF_OBSERVABLE	4
+#define EVL_XF_RINGS		0
+#define EVL_XF_VLANS		0
+#define EVL_XF_SOLICIT		1
+
+#define EVL_ELEMENT_NAME_MAX	64
+#define EVL_EXPORT_TEXT		256
 
 struct evl_factory {
 	const char *name;
@@ -47,47 +61,41 @@ struct evl_factory {
 				int clone_flags,
 				u32 *state_offp);
 	void (*dispose)(struct evl_element *e);
+	void (*sample)(struct evl_element *e);
 	const struct attribute_group **attrs;
 	int flags;
-	struct {
-		struct device_type type;
-		struct class *class;
-		struct cdev cdev;
-		struct device *dev;
-		dev_t sub_rdev;
-		kuid_t kuid;
-		kgid_t kgid;
-		unsigned long *minor_map;
-		DECLARE_HASHTABLE(name_hash, EVL_DEVHASH_BITS);
-		struct mutex hash_lock;
-	}; /* Internal. */
+	struct evl_factory_z *z;
+};
+
+enum evl_elem_state {
+	EVL_ELEM_PREP = 0,
+	EVL_ELEM_LIVE,
+	EVL_ELEM_RETIRED,
 };
 
 struct evl_element {
-	struct rcu_head rcu;
 	struct evl_factory *factory;
-	struct cdev cdev;
-	struct device *dev;
-	struct filename *devname;
-	unsigned int minor;
+	u32 slot;
+	u32 gen;
 	int clone_flags;
-	struct evl_inband_notify put_call;	/* last put from oob */
-	struct list_head flush;
-	struct hlist_node hash;
-	struct {
-		struct file *filp;
-		int efd;
-	} fpriv;
+	char name[EVL_ELEMENT_NAME_MAX];
+	int efd;
 	struct evl_scope *scope;
 	struct evl_map_node ns_node;
-	struct list_head owned;	/* in oob_mm_state->elements */
+	struct list_head owned;	/* process-exit list, Z linkage */
+	struct list_head reclaim;
+	u32 export_id;
+	int state;
+	int disposed;
+	bool boot_owner;
+	bool slot_held;
 };
 
 static inline const char *
 evl_element_name(struct evl_element *e)
 {
-	if (e->devname)
-		return e->devname->name;
+	if (e->name[0])
+		return e->name;
 
 	return NULL;
 }
@@ -125,24 +133,27 @@ static inline void evl_get_element(struct evl_element *e)
 	EVL_WARN_ON(CORE, ret);
 }
 
-/*
- * An element can be disposed of only after the device backing it is
- * removed. If @dev is valid, so is @e at the time of the call.
- */
-#define evl_get_element_by_dev(__dev, __type)				\
+struct evl_element *evl_resolve_binding(struct evl_file_binding *b);
+
+#define element_of(__filp, __type)					\
 	({								\
-		struct evl_element *__e = dev_get_drvdata(__dev);	\
-		__e ? ({ evl_get_element(__e);				\
-			container_of(__e, __type, element); }) : NULL;	\
+		struct evl_file_binding *__fbind = (__filp)->private_data; \
+		struct evl_element *__e = evl_resolve_binding(__fbind); \
+		container_of(__e, __type, element);			\
 	})
 
-/* Hide the element from sysfs operations. */
-static inline void evl_hide_element(struct evl_element *e)
-{
-	struct device *dev = e->dev;
-	if (dev)
-		dev_set_drvdata(dev, NULL);
-}
+/* Mark the export hidden. Does not drop a reference. */
+void evl_hide_element(struct evl_element *e);
+
+int evl_factory_clone_status(struct evl_factory *fac);
+
+ssize_t evl_host_show(struct device *dev, unsigned int field, char *buf);
+
+int evl_export_publish(struct evl_element *e, unsigned int field,
+		const char *text);
+
+int evl_factory_publish(struct evl_factory *fac, unsigned int field,
+		const char *text);
 
 static inline bool evl_element_is_public(struct evl_element *e)
 {

@@ -2719,24 +2719,15 @@ static void thread_factory_dispose(struct evl_element *e)
 	evl_inband_notify_drain(&thread->inband_signals);
 
 	if (state & EVL_T_USER)
-		kfree_rcu(thread, element.rcu);
+		kfree(thread);
 }
 
 /*
  * --------------------------------------------------------------
- * sysfs: z -> Z gates (doc 28 §4.1)
- *
- * The *_show() handlers run in-band on behalf of any reader of
- * /sys/devices/virtual/thread/<name>/, they are untrusted (z)
- * code. They may read values the trusted side publishes, but they
- * may not hold trusted locks, run trusted callbacks, or have
- * trusted code write into their buffers. Each gate below takes the
- * trusted lock, collects the values into trusted local storage,
- * drops the lock, and only then copies the values out. The
- * handlers format them.
+ * Thread snapshots. show() only formats a published copy.
+ * Sampling runs from evl_thread_publish(), not from sysfs, and does
+ * not move stat.lastperiod. pid and wchan are not exported.
  */
-
-#define EVL_THREAD_SNAP_NAMELEN		256
 
 struct evl_thread_sched_snap {
 	int cpu, bprio, cprio;
@@ -2776,23 +2767,6 @@ static void evl_thread_gate_sched(struct evl_thread *thread,
 	*out = s;
 }
 
-static void evl_thread_gate_wchan(struct evl_thread *thread,
-				char *out, size_t len)
-{
-	char name[EVL_THREAD_SNAP_NAMELEN];
-	struct evl_wait_channel *wchan;
-	unsigned long flags;
-
-	raw_spin_lock_irqsave(&thread->lock, flags);
-	wchan = thread->wchan;
-	lkl_evl_strncpy(name, wchan ? wchan->name : "-", sizeof(name));
-	raw_spin_unlock_irqrestore(&thread->lock, flags);
-
-	name[sizeof(name) - 1] = '\0';
-	lkl_evl_strncpy(out, name, len);
-	out[len - 1] = '\0';
-}
-
 #ifdef CONFIG_EVL_RUNSTATS
 
 struct evl_thread_stats_snap {
@@ -2801,11 +2775,8 @@ struct evl_thread_stats_snap {
 };
 
 /*
- * thread->stat.lastperiod only serves this gate: it remembers where
- * the previous reading stopped, so that the next one reports the
- * CPU usage since then. It is z-facing state kept in trusted memory,
- * written by trusted code only, and no trusted decision depends on
- * it.
+ * The usage window is whatever lastperiod already says. This sampler
+ * does not move it, and the host show() path does not call it.
  */
 static void evl_thread_gate_stats(struct evl_thread *thread,
 				struct evl_thread_stats_snap *out)
@@ -2830,8 +2801,6 @@ static void evl_thread_gate_stats(struct evl_thread *thread,
 	}
 
 	s.total = thread->stat.account.total;
-	thread->stat.lastperiod.total = s.total;
-	thread->stat.lastperiod.start = rq->last_account_switch;
 
 	s.isw = evl_opt_counter_read(&thread->stat.isw);
 	s.csw = evl_opt_counter_read(&thread->stat.csw);
@@ -2851,19 +2820,7 @@ static ssize_t state_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_thread *thread;
-	ssize_t ret;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	/* A value the trusted side publishes, read as is. */
-	ret = snprintf(buf, PAGE_SIZE, "%#x\n", READ_ONCE(thread->state));
-
-	evl_put_element(&thread->element);
-
-	return ret;
+	return evl_host_show(dev, EVL_XF_STATE, buf);
 }
 static DEVICE_ATTR_RO(state);
 
@@ -2871,169 +2828,106 @@ static ssize_t sched_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_thread_sched_snap s;
-	struct evl_thread *thread;
-	ssize_t ret;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	evl_thread_gate_sched(thread, &s);
-	evl_put_element(&thread->element);
-
-	ret = snprintf(buf, PAGE_SIZE, "%d %d %d %s ",
-		s.cpu, s.bprio, s.cprio, s.class_name);
-
-	if (s.class_info[0])
-		ret += snprintf(buf + ret, PAGE_SIZE - ret, "%s", s.class_info);
-	else
-		buf[ret - 1] = '\n'; /* overwrites trailing whitespace */
-
-	return ret;
+	return evl_host_show(dev, EVL_XF_SCHED, buf);
 }
 static DEVICE_ATTR_RO(sched);
 
-#ifdef CONFIG_EVL_RUNSTATS
-
-static ssize_t stats_show(struct device *dev,
-			struct device_attribute *attr,
-			char *buf)
+static void format_thread_stats(struct evl_thread *thread, char *buf, size_t len)
 {
+#ifdef CONFIG_EVL_RUNSTATS
 	struct evl_thread_stats_snap s;
 	ktime_t exectime, account;
-	struct evl_thread *thread;
 	int usage;
 
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
 	evl_thread_gate_stats(thread, &s);
-	evl_put_element(&thread->element);
-
 	exectime = s.exectime;
 	account = s.account;
-
 	if (account) {
 		while (account > 0xffffffffUL) {
 			exectime >>= 16;
 			account >>= 16;
 		}
-
 		exectime = ns_to_ktime(ktime_to_ns(exectime) * 1000LL +
 				ktime_to_ns(account) / 2);
 		usage = ktime_divns(exectime, ktime_to_ns(account));
 	} else {
 		usage = 0;
 	}
-
-	return snprintf(buf, PAGE_SIZE, "%Lu %Lu %Lu %Lu %Lu %d\n",
+	scnprintf(buf, len, "%Lu %Lu %Lu %Lu %Lu %d\n",
 		s.isw, s.csw, s.sc, s.rwa, s.total, usage);
+#else
+	scnprintf(buf, len, "0 0 0 0 0 0\n");
+#endif
 }
 
-#else
+void evl_thread_publish(struct evl_thread *thread)
+{
+	struct evl_thread_sched_snap sch;
+	char buf[EVL_EXPORT_TEXT];
+	int n;
+
+	if (!thread || !thread->element.export_id)
+		return;
+
+	scnprintf(buf, sizeof(buf), "%#x\n", READ_ONCE(thread->state));
+	evl_export_publish(&thread->element, EVL_XF_STATE, buf);
+
+	evl_thread_gate_sched(thread, &sch);
+	n = scnprintf(buf, sizeof(buf), "%d %d %d %s ",
+		sch.cpu, sch.bprio, sch.cprio, sch.class_name);
+	if (sch.class_info[0])
+		scnprintf(buf + n, sizeof(buf) - n, "%s", sch.class_info);
+	else if (n > 0)
+		buf[n - 1] = '\n';
+	evl_export_publish(&thread->element, EVL_XF_SCHED, buf);
+
+	scnprintf(buf, sizeof(buf), "%Lu\n",
+		ktime_to_ns(evl_get_thread_timeout(thread)));
+	evl_export_publish(&thread->element, EVL_XF_TIMEOUT, buf);
+
+	format_thread_stats(thread, buf, sizeof(buf));
+	evl_export_publish(&thread->element, EVL_XF_STATS, buf);
+
+	scnprintf(buf, sizeof(buf), "%d\n",
+		evl_element_is_observable(&thread->element));
+	evl_export_publish(&thread->element, EVL_XF_OBSERVABLE, buf);
+}
+
+static void thread_sample(struct evl_element *e)
+{
+	evl_thread_publish(container_of(e, struct evl_thread, element));
+}
 
 static ssize_t stats_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	return snprintf(buf, PAGE_SIZE, "0 0 0 0 0 0\n");
+	return evl_host_show(dev, EVL_XF_STATS, buf);
 }
-
-#endif	/* !CONFIG_EVL_RUNSTATS */
-
 static DEVICE_ATTR_RO(stats);
 
 static ssize_t timeout_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_thread *thread;
-	ktime_t timeout;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	timeout = evl_get_thread_timeout(thread); /* returns a value */
-	evl_put_element(&thread->element);
-
-	return snprintf(buf, PAGE_SIZE, "%Lu\n", ktime_to_ns(timeout));
+	return evl_host_show(dev, EVL_XF_TIMEOUT, buf);
 }
 static DEVICE_ATTR_RO(timeout);
-
-static ssize_t pid_show(struct device *dev,
-			struct device_attribute *attr,
-			char *buf)
-{
-	struct evl_thread *thread;
-	pid_t pid;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	pid = evl_get_inband_pid(thread);
-	evl_put_element(&thread->element);
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", pid);
-}
-static DEVICE_ATTR_RO(pid);
 
 static ssize_t observable_show(struct device *dev,
 			struct device_attribute *attr,
 			char *buf)
 {
-	struct evl_thread *thread;
-	bool observable;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	observable = evl_element_is_observable(&thread->element);
-	evl_put_element(&thread->element);
-
-	return snprintf(buf, PAGE_SIZE, "%d\n", observable);
+	return evl_host_show(dev, EVL_XF_OBSERVABLE, buf);
 }
 static DEVICE_ATTR_RO(observable);
-
-static ssize_t wchan_show(struct device *dev,
-			struct device_attribute *attr,
-			char *buf)
-{
-	char name[EVL_THREAD_SNAP_NAMELEN];
-	struct evl_thread *thread;
-
-	/*
-	 * Reading the wait channel is a sensitive operation:
-	 * safety-wise, and performance-wise since this locks the
-	 * thread scheduling state and disables interrupts in the
-	 * process. Reserve this to authorized users.
-	 */
-	if (!evl_may_access_factory(&evl_thread_factory))
-		return -EPERM;
-
-	thread = evl_get_element_by_dev(dev, struct evl_thread);
-	if (thread == NULL)
-		return -EIO;
-
-	evl_thread_gate_wchan(thread, name, sizeof(name));
-	evl_put_element(&thread->element);
-
-	return snprintf(buf, PAGE_SIZE, "%s\n", name);
-}
-static DEVICE_ATTR_RO(wchan);
 
 static struct attribute *thread_attrs[] = {
 	&dev_attr_state.attr,
 	&dev_attr_sched.attr,
 	&dev_attr_timeout.attr,
 	&dev_attr_stats.attr,
-	&dev_attr_pid.attr,
 	&dev_attr_observable.attr,
-	&dev_attr_wchan.attr,
 	NULL,
 };
 ATTRIBUTE_GROUPS(thread);
@@ -3043,6 +2937,7 @@ struct evl_factory evl_thread_factory = {
 	.fops	=	&thread_fops,
 	.build	=	thread_factory_build,
 	.dispose =	thread_factory_dispose,
+	.sample =	thread_sample,
 	.nrdev	=	CONFIG_EVL_NR_THREADS,
 	.attrs	=	thread_groups,
 	.flags	=	EVL_FACTORY_CLONE,

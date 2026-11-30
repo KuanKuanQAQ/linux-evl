@@ -346,6 +346,8 @@ void evl_notify_thread(struct evl_thread *thread,
 void evl_get_thread_state(struct evl_thread *thread,
 			struct evl_thread_state *statebuf);
 
+void evl_thread_publish(struct evl_thread *thread);
+
 int evl_detach_self(void);
 
 void evl_kick_thread(struct evl_thread *thread);

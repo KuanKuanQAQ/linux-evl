@@ -24,7 +24,9 @@ struct evl_file {
 
 struct evl_file_binding {
 	struct evl_file efile;
-	struct evl_element *element;
+	u32 bind_id;
+	u32 bind_gen;
+	bool has_efile;
 };
 
 int evl_open_file(struct evl_file *efilp,

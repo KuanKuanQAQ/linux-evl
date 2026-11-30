@@ -136,16 +136,27 @@ static __init int init_core(void)
 	if (ret)
 		goto cleanup_dovetail;
 
+	if (evl_is_running()) {
+		ret = evl_lkl_init();
+		if (ret)
+			goto cleanup_late_factories;
+	} else {
+		evl_mem_seal_boot_alloc();
+	}
+
 	/*
 	 * Eventually, bootstrap anything which may require factory
 	 * services.
 	 */
 	ret = evl_net_init();
 	if (ret)
-		goto cleanup_late_factories;
+		goto cleanup_lkl;
 
 	return 0;
 
+cleanup_lkl:
+	if (evl_is_running())
+		evl_lkl_cleanup();
 cleanup_late_factories:
 	evl_late_cleanup_factories();
 cleanup_dovetail:

@@ -112,6 +112,30 @@ config EVL_COREMEM_SIZE
 	The core heap is used for various internal allocations by
 	the EVL core. The size is expressed in Kilobytes.
 
+config EVL_LKL_RAM_SIZE_MB
+	int "Size of LKL RAM region (Mb)"
+	range 8 512
+	default 32
+	help
+	Size in Megabytes of the dedicated EVL memory region registered
+	and handed to LKL bootmem during kernel initialization.
+
+config EVL_LKL_HOST_HEAP_KB
+	int "Size of LKL host_ops metadata heap (Kb)"
+	range 256 16384
+	default 2048
+	help
+	Size in Kilobytes of the dedicated EVL heap used for LKL host_ops
+	synchronization objects and thread pool descriptors.
+
+config EVL_LKL_THREAD_POOL_SIZE
+	int "Number of pre-registered EVL OOB worker threads for LKL"
+	range 16 128
+	default 32
+	help
+	Maximum number of concurrently alive LKL kernel threads served
+	from the boot-time pre-registered EVL OOB thread pool.
+
 config EVL_NR_THREADS
 	int "Maximum number of threads"
 	range 1 4096

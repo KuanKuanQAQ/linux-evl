@@ -74,7 +74,77 @@ struct evl_heap {
 	u32 buckets[EVL_HEAP_MAX_BUCKETS];
 	hard_spinlock_t lock;
 	struct list_head next;
+	bool embedded_pagemap;
 };
+
+#define EVL_MAX_MEM_REGIONS	16
+
+enum evl_mem_region_tag {
+	EVL_MEM_SYSTEM_HEAP = 0,
+	EVL_MEM_SHARED_HEAP,
+	EVL_MEM_LKL_RAM,
+	EVL_MEM_LKL_HOST_HEAP,
+	EVL_MEM_THREAD_STACKS,
+	EVL_MEM_STATIC_IMAGE,
+};
+
+#define EVL_MEM_F_PRIVATE	BIT(0)
+#define EVL_MEM_F_SHARED	BIT(1)
+#define EVL_MEM_F_VMAPPED	BIT(2)
+#define EVL_MEM_F_GUARDED_SLOTS	BIT(3)
+#define EVL_MEM_F_IN_USE	BIT(4)
+
+struct page;
+
+struct evl_mem_region {
+	const char *name;
+	enum evl_mem_region_tag tag;
+	unsigned long flags;
+	void *vaddr;
+	size_t size;
+	void *raw_vaddr;
+	size_t raw_size;
+	unsigned long nr_pages;
+	unsigned long meta_pages;
+	struct page **pages;
+	void **slot_vaddrs;
+	unsigned int nr_slots;
+	size_t slot_size;
+	bool active;
+};
+
+struct evl_mem_region *evl_mem_alloc_region(const char *name,
+					    enum evl_mem_region_tag tag,
+					    size_t size,
+					    unsigned long flags);
+
+struct evl_mem_region *evl_mem_alloc_guarded_slots(const char *name,
+						   enum evl_mem_region_tag tag,
+						   unsigned int nr_slots,
+						   size_t slot_size,
+						   unsigned long flags);
+
+struct evl_mem_region *evl_mem_register_region(const char *name,
+					       enum evl_mem_region_tag tag,
+					       void *vaddr,
+					       size_t size,
+					       struct page **pages,
+					       unsigned long nr_pages,
+					       unsigned long flags);
+
+void evl_mem_free_region(struct evl_mem_region *region);
+
+void evl_mem_unregister_region(struct evl_mem_region *region);
+
+int evl_mem_for_each_region(int (*fn)(const struct evl_mem_region *r, void *ctx),
+			    void *ctx);
+
+void evl_mem_seal_boot_alloc(void);
+
+bool evl_mem_boot_alloc_is_sealed(void);
+
+int evl_init_heap_in_region(struct evl_heap *heap,
+			    struct evl_mem_region *region);
 
 extern struct evl_heap evl_system_heap;
 

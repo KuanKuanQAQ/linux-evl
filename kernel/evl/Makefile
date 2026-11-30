@@ -25,6 +25,8 @@ evl-y :=		\
 	work.o		\
 	xbuf.o
 
-evl-y += lkl_host.o lkl_blob.o
+evl-y += lkl_host.o lkl_pool.o lkl_jmpbuf.o lkl_blob.o
+
+OBJECT_FILES_NON_STANDARD_lkl_jmpbuf.o := y
 
 evl-$(CONFIG_FTRACE) +=	trace.o

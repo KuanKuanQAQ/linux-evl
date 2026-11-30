@@ -241,6 +241,8 @@ int evl_init_thread(struct evl_thread *thread,
 	thread->rrperiod = EVL_INFINITE;
 	thread->wchan = NULL;
 	thread->wait_data = NULL;
+	thread->lkl_worker = NULL;
+	memset(thread->lkl_tls, 0, sizeof(thread->lkl_tls));
 	thread->sstate = NULL;
 	thread->observable = iattr->observable;
 	atomic_set(&thread->held_mutex_count, 0);

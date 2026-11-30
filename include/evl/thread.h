@@ -66,6 +66,8 @@ struct evl_init_thread_attr {
 	union evl_sched_param sched_param;
 };
 
+#define EVL_LKL_MAX_TLS_KEYS	8
+
 struct evl_thread {
 	hard_spinlock_t lock;
 	struct lock_class_key lock_key;	/* lockdep disambiguation */
@@ -141,6 +143,8 @@ struct evl_thread {
 	struct dovetail_altsched_context altsched;
 	__u32 local_info;
 	void *wait_data;
+	void *lkl_worker;
+	void *lkl_tls[EVL_LKL_MAX_TLS_KEYS];
 	struct {
 		struct evl_poll_watchpoint *table;
 		unsigned int generation;

@@ -111,7 +111,7 @@ static void register_owned_element(struct evl_element *e)
 	struct oob_mm_state *p = dovetail_mm_state();
 	unsigned long flags;
 
-	if (EVL_WARN_ON(CORE, test_bit(EVL_MM_INIT_BIT, &p->flags)))
+	if (EVL_WARN_ON(CORE, !test_bit(EVL_MM_INIT_BIT, &p->flags)))
 		return;
 
 	raw_spin_lock_irqsave(&p->lock, flags);

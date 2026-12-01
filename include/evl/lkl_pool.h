@@ -88,6 +88,10 @@ int evl_lkl_pool_init(struct evl_lkl_pool *pool,
 
 void evl_lkl_pool_seal(struct evl_lkl_pool *pool);
 
+bool evl_lkl_pool_is_sealed(const struct evl_lkl_pool *pool);
+
+unsigned int evl_lkl_pool_active_count(struct evl_lkl_pool *pool);
+
 void evl_lkl_pool_cleanup(struct evl_lkl_pool *pool,
 			  struct evl_heap *host_heap);
 

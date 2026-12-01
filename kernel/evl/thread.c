@@ -515,11 +515,31 @@ static int kthread_trampoline(void *arg)
 	return 0;
 }
 
+static bool evl_kthread_boot_sealed;
+
+void evl_kthread_seal_boot_alloc(void)
+{
+	WRITE_ONCE(evl_kthread_boot_sealed, true);
+	smp_mb();
+}
+EXPORT_SYMBOL_GPL(evl_kthread_seal_boot_alloc);
+
+bool evl_kthread_boot_is_sealed(void)
+{
+	return READ_ONCE(evl_kthread_boot_sealed);
+}
+EXPORT_SYMBOL_GPL(evl_kthread_boot_is_sealed);
+
 int __evl_run_kthread(struct evl_kthread *kthread, int clone_flags)
 {
 	struct evl_thread *thread = &kthread->thread;
 	struct task_struct *p;
 	int ret;
+
+	if (unlikely(evl_kthread_boot_is_sealed())) {
+		ret = -EPERM;
+		goto fail_element;
+	}
 
 	ret = evl_init_element(&thread->element,
 			&evl_thread_factory, clone_flags);

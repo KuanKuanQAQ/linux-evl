@@ -128,6 +128,9 @@ int evl_lkl_pool_init(struct evl_lkl_pool *pool,
 	    stacks_region->slot_size != EVL_LKL_STACK_SIZE)
 		return -EINVAL;
 
+	if (evl_lkl_pool_is_sealed(pool))
+		return -EPERM;
+
 	memset(pool, 0, sizeof(*pool));
 	raw_spin_lock_init(&pool->lock);
 	INIT_LIST_HEAD(&pool->free_list);
@@ -182,6 +185,26 @@ void evl_lkl_pool_seal(struct evl_lkl_pool *pool)
 {
 	WRITE_ONCE(pool->sealed, true);
 	smp_mb();
+}
+
+bool evl_lkl_pool_is_sealed(const struct evl_lkl_pool *pool)
+{
+	return pool && READ_ONCE(pool->sealed);
+}
+
+unsigned int evl_lkl_pool_active_count(struct evl_lkl_pool *pool)
+{
+	unsigned long flags;
+	unsigned int active;
+
+	if (!pool || !pool->workers)
+		return 0;
+
+	raw_spin_lock_irqsave(&pool->lock, flags);
+	active = pool->active_cnt;
+	raw_spin_unlock_irqrestore(&pool->lock, flags);
+
+	return active;
 }
 
 void evl_lkl_pool_cleanup(struct evl_lkl_pool *pool,

@@ -138,9 +138,13 @@ static __init int init_core(void)
 
 	if (evl_is_running()) {
 		ret = evl_lkl_init();
-		if (ret)
+		if (ret) {
+			if (evl_lkl_is_parked())
+				goto out_parked;
 			goto cleanup_late_factories;
+		}
 	} else {
+		evl_kthread_seal_boot_alloc();
 		evl_mem_seal_boot_alloc();
 	}
 
@@ -155,8 +159,8 @@ static __init int init_core(void)
 	return 0;
 
 cleanup_lkl:
-	if (evl_is_running())
-		evl_lkl_cleanup();
+	if (evl_is_running() && evl_lkl_cleanup())
+		goto out_parked;
 cleanup_late_factories:
 	evl_late_cleanup_factories();
 cleanup_dovetail:
@@ -178,6 +182,17 @@ cleanup_stage:
 	disable_oob_stage();
 	set_evl_state(EVL_STATE_STOPPED);
 
+	return ret;
+
+out_parked:
+	/*
+	 * LKL timed out or remained busy during boot/halt rollback. Keep
+	 * EVL core infrastructure (factories, dovetail, scheduler, timers,
+	 * OOB stage, and memory regions) parked so still-running LKL OOB
+	 * threads cannot hit UAF.
+	 */
+	printk(EVL_ERR "leaving EVL core parked after LKL failure (%d) to prevent UAF\n",
+	       ret);
 	return ret;
 }
 

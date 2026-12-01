@@ -393,27 +393,37 @@ struct evl_kthread {
 	struct evl_inband_notify done_notify;	/* completes ->done */
 };
 
+void evl_kthread_seal_boot_alloc(void);
+
+bool evl_kthread_boot_is_sealed(void);
+
 int __evl_run_kthread(struct evl_kthread *kthread, int clone_flags);
 
 #define _evl_run_kthread(__kthread, __affinity, __fn, __arg,		\
 			__priority, __clone_flags, __fmt, __args...)	\
 	({								\
 		int __ret;						\
-		struct evl_init_thread_attr __iattr = {			\
-			.flags = 0,					\
-			.affinity = __affinity,				\
-			.observable = NULL,				\
-			.sched_class = &evl_sched_fifo,			\
-			.sched_param.fifo.prio = __priority,		\
-		};							\
-		(__kthread)->threadfn = __fn;				\
-		(__kthread)->arg = __arg;				\
-		(__kthread)->status = 0;				\
-		init_completion(&(__kthread)->done);			\
-		__ret = evl_init_thread(&(__kthread)->thread, &__iattr,	\
-					NULL, __fmt, ##__args);		\
-		if (!__ret)						\
-			__ret = __evl_run_kthread(__kthread, __clone_flags); \
+		if (unlikely(evl_kthread_boot_is_sealed())) {		\
+			__ret = -EPERM;					\
+		} else {						\
+			struct evl_init_thread_attr __iattr = {		\
+				.flags = 0,				\
+				.affinity = __affinity,			\
+				.observable = NULL,			\
+				.sched_class = &evl_sched_fifo,		\
+				.sched_param.fifo.prio = __priority,	\
+			};						\
+			(__kthread)->threadfn = __fn;			\
+			(__kthread)->arg = __arg;			\
+			(__kthread)->status = 0;			\
+			init_completion(&(__kthread)->done);		\
+			__ret = evl_init_thread(&(__kthread)->thread,	\
+						&__iattr, NULL,		\
+						__fmt, ##__args);	\
+			if (!__ret)					\
+				__ret = __evl_run_kthread(__kthread,	\
+							__clone_flags);	\
+		}							\
 		__ret;							\
 	})
 

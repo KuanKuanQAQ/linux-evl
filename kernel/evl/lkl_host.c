@@ -11,6 +11,7 @@
 #include <linux/printk.h>
 #include <linux/bug.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/err.h>
 #include <linux/string.h>
@@ -39,7 +40,7 @@ module_param_named(lkl_mem_mb, lkl_mem_mb_arg, ulong, 0444);
 static unsigned int lkl_pool_size_arg = CONFIG_EVL_LKL_THREAD_POOL_SIZE;
 module_param_named(lkl_pool_size, lkl_pool_size_arg, uint, 0444);
 
-static bool lkl_selftest_arg = true;
+static bool lkl_selftest_arg;
 module_param_named(lkl_selftest, lkl_selftest_arg, bool, 0444);
 
 static bool lkl_runtime_print_arg;
@@ -81,7 +82,12 @@ static DEFINE_HARD_SPINLOCK(lkl_ram_lock);
 static struct evl_lkl_pool lkl_pool;
 
 static bool lkl_booting;
-static bool lkl_boot_timed_out;
+static bool lkl_parked;
+
+bool evl_lkl_is_parked(void)
+{
+	return READ_ONCE(lkl_parked);
+}
 
 /* ------------------------------------------------ OOB Print & Panic */
 
@@ -366,6 +372,7 @@ static DEFINE_HARD_SPINLOCK(lkl_timer_lock);
 static struct evl_ksem lkl_timer_fire_sem;
 static struct evl_kthread lkl_timer_kthread;
 static bool lkl_timer_kthread_started;
+static atomic_t lkl_timer_busy = ATOMIC_INIT(0);
 static void *lkl_timer_stack_base;
 static void *lkl_timer_stack_top;
 static struct lkl_jmp_buf lkl_timer_exit_jb;
@@ -429,6 +436,7 @@ static void evl_lkl_timer_worker_main(void *arg)
 			if (!fn)
 				break;
 
+			atomic_inc(&lkl_timer_busy);
 			evl_lkl_call_on_stack(lkl_timer_stack_top,
 					      &lkl_timer_exit_jb,
 					      evl_lkl_invoke_timer_fn,
@@ -438,6 +446,7 @@ static void evl_lkl_timer_worker_main(void *arg)
 				printk(EVL_ERR "LKL timer stack canary corrupted\n");
 				BUG();
 			}
+			atomic_dec(&lkl_timer_busy);
 		}
 	}
 }
@@ -1048,13 +1057,58 @@ static void evl_lkl_reset_timers(void)
 		evl_lkl_timer_free(&lkl_timers[i]);
 }
 
-void evl_lkl_cleanup(void)
+static struct evl_kthread seal_probe_kthread;
+
+static int __init evl_lkl_verify_boot_seals(void)
 {
+	struct evl_mem_region *bad_r;
+	int ret;
+
+	if (!evl_lkl_pool_is_sealed(&lkl_pool) ||
+	    !evl_kthread_boot_is_sealed()) {
+		printk(EVL_ERR "LKL selftest[seal] FAILED: seal flags not set\n");
+		return -EIO;
+	}
+
+	ret = evl_lkl_pool_init(&lkl_pool, &evl_lkl_heap,
+				lkl_stacks_region, lkl_pool.nr_workers);
+	if (ret != -EPERM) {
+		printk(EVL_ERR "LKL selftest[seal] FAILED: pool_init returned %d\n",
+		       ret);
+		return -EIO;
+	}
+
+	ret = evl_run_kthread(&seal_probe_kthread, selftest_trivial_fn, NULL,
+			      EVL_LKL_WORKER_PRIO, 0, "evl-lkl-sealed-probe");
+	if (ret != -EPERM) {
+		printk(EVL_ERR "LKL selftest[seal] FAILED: evl_run_kthread returned %d\n",
+		       ret);
+		return -EIO;
+	}
+
+	bad_r = evl_mem_alloc_region("evl-lkl-sealed-probe", EVL_MEM_LKL_RAM,
+				     PAGE_SIZE, EVL_MEM_F_PRIVATE);
+	if (!IS_ERR(bad_r) || PTR_ERR(bad_r) != -EPERM) {
+		printk(EVL_ERR "LKL selftest[seal] FAILED: mem_alloc returned %ld\n",
+		       IS_ERR(bad_r) ? PTR_ERR(bad_r) : 0L);
+		return -EIO;
+	}
+
+	printk(EVL_INFO "LKL boot seal check passed (mem=-EPERM, pool=-EPERM, kthread=-EPERM)\n");
+	return 0;
+}
+
+int evl_lkl_cleanup(void)
+{
+	unsigned long timeout;
+	unsigned int active;
+	int wait_ms;
+
 	inband_context_only();
 
-	if (lkl_boot_timed_out) {
-		printk(EVL_WARNING "skipping LKL teardown after boot timeout to avoid UAF\n");
-		return;
+	if (READ_ONCE(lkl_parked)) {
+		printk(EVL_WARNING "LKL already parked; skipping teardown to avoid UAF\n");
+		return -EBUSY;
 	}
 
 	/* R1: Ask evl-lkl-boot to run lkl_sys_halt() + lkl_cleanup() if running */
@@ -1062,14 +1116,43 @@ void evl_lkl_cleanup(void)
 		reinit_completion(&lkl_boot_done);
 		WRITE_ONCE(lkl_boot_cmd, EVL_LKL_BOOT_CMD_HALT);
 		evl_up(&lkl_boot_cmd_sem);
-		wait_for_completion_timeout(&lkl_boot_done,
-					    msecs_to_jiffies(EVL_LKL_BOOT_TIMEOUT_MS));
+		timeout = wait_for_completion_timeout(&lkl_boot_done,
+					msecs_to_jiffies(EVL_LKL_BOOT_TIMEOUT_MS));
+		if (timeout == 0) {
+			WRITE_ONCE(lkl_parked, true);
+			printk(EVL_ERR "LKL halt timed out after %u ms; leaving LKL and EVL core parked to prevent UAF\n",
+			       EVL_LKL_BOOT_TIMEOUT_MS);
+			return -ETIMEDOUT;
+		}
 		evl_inband_notify_drain(&lkl_boot_done_notify);
+	}
+
+	/*
+	 * Disarm all timers (non-blocking) and confirm every pool worker and
+	 * the timer thread have unwound off their 64KB stacks before stopping
+	 * kthreads or releasing memory. A worker stuck in evl_lkl_sem_down()
+	 * ignores -EINTR, so calling evl_stop_kthread() on it would hang or
+	 * risk tearing down in-use stacks; park safely instead.
+	 */
+	evl_lkl_reset_timers();
+
+	for (wait_ms = 0; wait_ms < 200; wait_ms++) {
+		if (evl_lkl_pool_active_count(&lkl_pool) == 0 &&
+		    atomic_read(&lkl_timer_busy) == 0)
+			break;
+		msleep(1);
+	}
+
+	active = evl_lkl_pool_active_count(&lkl_pool);
+	if (active != 0 || atomic_read(&lkl_timer_busy) != 0) {
+		WRITE_ONCE(lkl_parked, true);
+		printk(EVL_ERR "LKL still busy during teardown (active_workers=%u, timer_busy=%d); leaving LKL and EVL core parked to prevent UAF\n",
+		       active, atomic_read(&lkl_timer_busy));
+		return -EBUSY;
 	}
 
 	/* R2: Stop all EVL oob threads (helpers, timer, boot, pool) */
 	evl_lkl_stop_test_helpers();
-	evl_lkl_reset_timers();
 
 	if (lkl_timer_kthread_started) {
 		evl_stop_kthread(&lkl_timer_kthread);
@@ -1104,6 +1187,8 @@ void evl_lkl_cleanup(void)
 		evl_mem_free_region(lkl_ram_region);
 		lkl_ram_region = NULL;
 	}
+
+	return 0;
 }
 
 int __init evl_lkl_init(void)
@@ -1210,12 +1295,19 @@ int __init evl_lkl_init(void)
 	lkl_boot_kthread_started = true;
 
 	/*
-	 * 8. Seal boot-time memory allocation and thread pool STRICTLY BEFORE
-	 * calling lkl_start_kernel(), proving LKL boots with zero Linux
-	 * dynamic allocations or kthread creations.
+	 * 8. Seal boot-time memory allocation, thread pool, and EVL kthread
+	 * creation STRICTLY BEFORE calling lkl_start_kernel(), proving LKL
+	 * boots with zero Linux dynamic allocations or kthread creations.
 	 */
 	evl_lkl_pool_seal(&lkl_pool);
+	evl_kthread_seal_boot_alloc();
 	evl_mem_seal_boot_alloc();
+
+	if (lkl_selftest_arg) {
+		ret = evl_lkl_verify_boot_seals();
+		if (ret)
+			goto fail;
+	}
 
 	/* 9. Trigger LKL boot inside evl-lkl-boot (pure OOB on 64KB stack) */
 	WRITE_ONCE(lkl_booting, true);
@@ -1227,8 +1319,8 @@ int __init evl_lkl_init(void)
 					      msecs_to_jiffies(EVL_LKL_BOOT_TIMEOUT_MS));
 	if (timeout == 0) {
 		WRITE_ONCE(lkl_booting, false);
-		lkl_boot_timed_out = true;
-		printk(EVL_ERR "LKL boot timed out after %u ms; leaving LKL parked to prevent UAF\n",
+		WRITE_ONCE(lkl_parked, true);
+		printk(EVL_ERR "LKL boot timed out after %u ms; leaving LKL and EVL core parked to prevent UAF\n",
 		       EVL_LKL_BOOT_TIMEOUT_MS);
 		return -ETIMEDOUT;
 	}
@@ -1236,13 +1328,13 @@ int __init evl_lkl_init(void)
 	evl_inband_notify_drain(&lkl_boot_done_notify);
 	WRITE_ONCE(lkl_booting, false);
 
-	/* Selftest helpers are no longer needed once boot selftest finishes */
-	evl_lkl_stop_test_helpers();
-
 	if (lkl_boot_result) {
 		ret = lkl_boot_result;
 		goto fail;
 	}
+
+	/* Selftest helpers are no longer needed once boot selftest finishes */
+	evl_lkl_stop_test_helpers();
 
 	printk(EVL_INFO "LKL started under EVL (mem=%luMB, pool=%u workers, active=%u, peak=%u)\n",
 	       lkl_mem_mb_arg, lkl_pool.nr_workers,

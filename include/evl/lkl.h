@@ -134,6 +134,7 @@ void lkl_bug(const char *fmt, ...);
 
 /* EVL LKL bootstrap and teardown (kernel/evl/lkl_host.c). */
 int evl_lkl_init(void);
-void evl_lkl_cleanup(void);
+int evl_lkl_cleanup(void);
+bool evl_lkl_is_parked(void);
 
 #endif /* !_EVL_LKL_H */

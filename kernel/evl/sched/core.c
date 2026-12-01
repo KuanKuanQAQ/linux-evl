@@ -180,6 +180,9 @@ static void init_rq(struct evl_rq *rq, int cpu)
 	evl_init_timer_on_rq(&rq->inband_timer, &evl_mono_clock, NULL,
 			rq, EVL_TIMER_IGRAVITY);
 	evl_set_timer_name(&rq->inband_timer, rq->proxy_timer_name);
+	evl_init_timer_on_rq(&rq->inband_control, &evl_mono_clock,
+			evl_inband_control_tick, rq, EVL_TIMER_IGRAVITY);
+	evl_set_timer_name(&rq->inband_control, "[inband-control]");
 	evl_init_timer_on_rq(&rq->rrbtimer, &evl_mono_clock, roundrobin_handler,
 			rq, EVL_TIMER_IGRAVITY);
 	evl_set_timer_name(&rq->rrbtimer, rq->rrb_timer_name);
@@ -212,6 +215,7 @@ static void init_rq(struct evl_rq *rq, int cpu)
 
 static void destroy_rq(struct evl_rq *rq)
 {
+	evl_destroy_timer(&rq->inband_control);
 	evl_destroy_timer(&rq->inband_timer);
 	evl_destroy_timer(&rq->rrbtimer);
 	kfree(rq->proxy_timer_name);

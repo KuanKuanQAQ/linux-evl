@@ -77,17 +77,18 @@ int evl_factory_z_setup(struct evl_factory *fac)
 	raw_spin_lock_init(&z->lock);
 	z->kuid = GLOBAL_ROOT_UID;
 	z->kgid = GLOBAL_ROOT_GID;
-	z->domain_ok = true;
+	z->domain_ok = false;
 	z->prebuilt = evl_factory_stage == EVL_STAGE_PREPARING;
+	z->lkl_minor = -1;
+	z->lkl_node_id = 0;
+	z->rofs_id = 0;
 
 	if (fac->nrdev) {
 		z->slot_map = bitmap_zalloc(fac->nrdev, GFP_KERNEL);
-		z->host_minor = bitmap_zalloc(fac->nrdev, GFP_KERNEL);
 		z->slot = kcalloc(fac->nrdev, sizeof(*z->slot), GFP_KERNEL);
 		z->gen = kcalloc(fac->nrdev, sizeof(*z->gen), GFP_KERNEL);
-		if (!z->slot_map || !z->host_minor || !z->slot || !z->gen) {
+		if (!z->slot_map || !z->slot || !z->gen) {
 			bitmap_free(z->slot_map);
-			bitmap_free(z->host_minor);
 			kfree(z->slot);
 			kfree(z->gen);
 			kfree(z);
@@ -110,7 +111,6 @@ void evl_factory_z_free(struct evl_factory *fac)
 		return;
 
 	bitmap_free(z->slot_map);
-	bitmap_free(z->host_minor);
 	kfree(z->slot);
 	kfree(z->gen);
 	kfree(z);
@@ -157,6 +157,9 @@ int evl_init_element(struct evl_element *e, struct evl_factory *fac,
 	e->gen = fac->z->gen[slot];
 	e->clone_flags = clone_flags;
 	e->efd = -1;
+	e->lkl_minor = -1;
+	e->lkl_node_id = 0;
+	e->rofs_id = 0;
 	e->state = EVL_ELEM_PREP;
 	e->slot_held = true;
 	evl_init_map_node(&e->ns_node);
@@ -243,6 +246,30 @@ int evl_commit_element(struct evl_element *e)
 	raw_spin_unlock_irqrestore(&z->lock, flags);
 
 	return ret;
+}
+
+struct evl_element *evl_lookup_element_slot(struct evl_factory *fac,
+					    u32 slot, u32 gen)
+{
+	struct evl_factory_z *z;
+	struct evl_element *e = NULL;
+	unsigned long flags;
+
+	if (!fac || !fac->z || slot >= fac->nrdev)
+		return NULL;
+
+	z = fac->z;
+	raw_spin_lock_irqsave(&z->lock, flags);
+	if (z->slot && z->slot[slot]) {
+		struct evl_element *cand = z->slot[slot];
+
+		if (cand->gen == gen && cand->state == EVL_ELEM_LIVE &&
+		    __evl_get_element(cand))
+			e = cand;
+	}
+	raw_spin_unlock_irqrestore(&z->lock, flags);
+
+	return e;
 }
 
 static struct evl_export *export_of(u32 id)
@@ -439,13 +466,20 @@ EXPORT_SYMBOL_GPL(evl_hide_element);
 struct evl_element *evl_export_element(u32 export_id, u32 gen)
 {
 	struct evl_export *x = export_of(export_id);
+	struct evl_element *e = NULL;
+	unsigned long flags;
 
-	if (!x || !x->live || x->hidden || x->gen != gen)
-		return NULL;
-	if (!x->element || x->element->state != EVL_ELEM_LIVE)
+	if (!x)
 		return NULL;
 
-	return x->element;
+	raw_spin_lock_irqsave(&export_lock, flags);
+	if (x->live && !x->hidden && x->gen == gen &&
+	    x->element && x->element->state == EVL_ELEM_LIVE &&
+	    __evl_get_element(x->element))
+		e = x->element;
+	raw_spin_unlock_irqrestore(&export_lock, flags);
+
+	return e;
 }
 
 static void reclaim_enqueue(struct evl_element *e)
@@ -462,9 +496,10 @@ static void reclaim_enqueue(struct evl_element *e)
 static void reclaim_body(struct evl_element *e)
 {
 	/*
-	 * Host teardown is a record only. dispose() runs on this
-	 * trusted thread whether or not the host worker runs.
+	 * Retire LKL /dev/evl node and read-only host mirror synchronously,
+	 * post async sysfs shell teardown, then run trusted dispose().
 	 */
+	evl_lkl_retire_element(e);
 	evl_host_retire(e);
 	if (e->factory && e->factory->dispose)
 		e->factory->dispose(e);
@@ -553,14 +588,13 @@ void evl_reclaim_stop(void)
 	}
 }
 
-int evl_factory_clone_status(struct evl_factory *fac)
+int evl_factory_clone_status(struct evl_factory *fac, bool from_lkl)
 {
 	if (evl_factory_stage == EVL_STAGE_STOPPING)
 		return -ESHUTDOWN;
-	if (evl_factory_stage == EVL_STAGE_SEALED)
-		return -EPERM;
-	if (fac->z && !fac->z->domain_ok &&
-			(fac->flags & (EVL_FACTORY_CLONE | EVL_FACTORY_SINGLE)))
+	if (!from_lkl)
+		return -EROFS;
+	if (!fac || !fac->z || !fac->z->domain_ok)
 		return -ENODEV;
 
 	return 0;
@@ -603,17 +637,31 @@ int evl_bind_file(struct file *filp, struct evl_element *e,
 		return -ENODEV;
 	}
 
-	fb = kzalloc(sizeof(*fb), GFP_KERNEL);
-	if (!fb) {
-		if (get_ref)
-			evl_put_element(e);
-		return -ENOMEM;
+	fb = evl_lkl_zalloc(sizeof(*fb));
+	if (fb) {
+		fb->from_lkl_heap = true;
+	} else {
+		/* Never spill trusted bindings into host slab once sealed. */
+		if (evl_factory_stage != EVL_STAGE_PREPARING) {
+			if (get_ref)
+				evl_put_element(e);
+			return -ENOMEM;
+		}
+		fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+		if (!fb) {
+			if (get_ref)
+				evl_put_element(e);
+			return -ENOMEM;
+		}
 	}
 
 	if (with_efile) {
 		ret = evl_open_file(&fb->efile, filp);
 		if (ret) {
-			kfree(fb);
+			if (fb->from_lkl_heap)
+				evl_lkl_free(fb);
+			else
+				kfree(fb);
 			if (get_ref)
 				evl_put_element(e);
 			return ret;
@@ -632,7 +680,10 @@ int evl_bind_file(struct file *filp, struct evl_element *e,
 		raw_spin_unlock_irqrestore(&bind_lock, flags);
 		if (with_efile)
 			evl_release_file(&fb->efile);
-		kfree(fb);
+		if (fb->from_lkl_heap)
+			evl_lkl_free(fb);
+		else
+			kfree(fb);
 		if (get_ref)
 			evl_put_element(e);
 		return -ENOSPC;
@@ -676,7 +727,76 @@ void evl_unbind_file(struct file *filp)
 	}
 
 	filp->private_data = NULL;
-	kfree(fb);
+	if (fb->from_lkl_heap)
+		evl_lkl_free(fb);
+	else
+		kfree(fb);
+	if (e)
+		evl_put_element(e);
+}
+
+int evl_bind_embedded(struct evl_file_binding *fb, struct evl_element *e,
+		      bool get_ref)
+{
+	unsigned long flags;
+	unsigned int i;
+	int slot = -1;
+
+	memset(fb, 0, sizeof(*fb));
+
+	if (get_ref && !__evl_get_element(e))
+		return -ESTALE;
+	if (e->state != EVL_ELEM_LIVE) {
+		if (get_ref)
+			evl_put_element(e);
+		return -ENODEV;
+	}
+
+	raw_spin_lock_irqsave(&bind_lock, flags);
+	for (i = 0; i < EVL_BIND_MAX; i++) {
+		if (!bindings[i].live) {
+			slot = i;
+			break;
+		}
+	}
+	if (slot < 0) {
+		raw_spin_unlock_irqrestore(&bind_lock, flags);
+		if (get_ref)
+			evl_put_element(e);
+		return -ENOSPC;
+	}
+
+	bindings[slot].gen++;
+	if (bindings[slot].gen == 0)
+		bindings[slot].gen = 1;
+	bindings[slot].obj_gen = e->gen;
+	bindings[slot].element = e;
+	bindings[slot].live = true;
+	fb->bind_id = slot + 1;
+	fb->bind_gen = bindings[slot].gen;
+	raw_spin_unlock_irqrestore(&bind_lock, flags);
+
+	return 0;
+}
+
+void evl_unbind_embedded(struct evl_file_binding *fb)
+{
+	struct evl_element *e = NULL;
+	unsigned long flags;
+
+	if (!fb || !fb->bind_id || fb->bind_id > EVL_BIND_MAX)
+		return;
+
+	raw_spin_lock_irqsave(&bind_lock, flags);
+	if (bindings[fb->bind_id - 1].gen == fb->bind_gen) {
+		e = bindings[fb->bind_id - 1].element;
+		bindings[fb->bind_id - 1].element = NULL;
+		bindings[fb->bind_id - 1].live = false;
+	}
+	raw_spin_unlock_irqrestore(&bind_lock, flags);
+
+	fb->bind_id = 0;
+	fb->bind_gen = 0;
 	if (e)
 		evl_put_element(e);
 }

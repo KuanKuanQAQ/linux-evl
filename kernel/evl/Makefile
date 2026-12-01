@@ -7,6 +7,7 @@ evl-y :=		\
 	factory_boot.o	\
 	factory_lkl.o	\
 	factory_linux.o	\
+	factory_rofs.o	\
 	file.o		\
 	inband_notify.o	\
 	init.o		\

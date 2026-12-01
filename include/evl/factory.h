@@ -80,6 +80,9 @@ struct evl_element {
 	int clone_flags;
 	char name[EVL_ELEMENT_NAME_MAX];
 	int efd;
+	int lkl_minor;
+	u32 lkl_node_id;
+	u32 rofs_id;
 	struct evl_scope *scope;
 	struct evl_map_node ns_node;
 	struct list_head owned;	/* process-exit list, Z linkage */
@@ -145,7 +148,7 @@ struct evl_element *evl_resolve_binding(struct evl_file_binding *b);
 /* Mark the export hidden. Does not drop a reference. */
 void evl_hide_element(struct evl_element *e);
 
-int evl_factory_clone_status(struct evl_factory *fac);
+int evl_factory_clone_status(struct evl_factory *fac, bool from_lkl);
 
 ssize_t evl_host_show(struct device *dev, unsigned int field, char *buf);
 
@@ -208,6 +211,8 @@ void evl_early_cleanup_factories(void);
 int evl_late_init_factories(void);
 
 void evl_late_cleanup_factories(void);
+
+int evl_factory_complete_lkl_boot(void);
 
 extern struct evl_factory evl_clock_factory;
 extern struct evl_factory evl_control_factory;

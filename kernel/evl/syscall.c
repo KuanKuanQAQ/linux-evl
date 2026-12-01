@@ -39,6 +39,15 @@ static const char *evl_sysnames[] = {
 	   __EVL_SYSCALL_NAME(write),
 	   __EVL_SYSCALL_NAME(ioctl),
 	   __EVL_SYSCALL_NAME(functl),
+	   __EVL_SYSCALL_NAME(ifunctl),
+	   __EVL_SYSCALL_NAME(lkl_open),
+	   __EVL_SYSCALL_NAME(lkl_close),
+	   __EVL_SYSCALL_NAME(lkl_ioctl),
+	   __EVL_SYSCALL_NAME(lkl_read),
+	   __EVL_SYSCALL_NAME(lkl_write),
+	   __EVL_SYSCALL_NAME(lkl_fcntl),
+	   __EVL_SYSCALL_NAME(lkl_dup),
+	   __EVL_SYSCALL_NAME(lkl_mmap),
 };
 
 static __EVL_SYSCALL(read, (int fd, char __user *u_buf, size_t size))
@@ -181,6 +190,43 @@ void invoke_syscall(unsigned int nr, struct pt_regs *regs,
 				(unsigned int)args[1],
 				args[2]);
 		break;
+	case sys_evl_lkl_open:
+		ret = evl_lkl_sys_open((const char __user *)args[0],
+				       (int)args[1], (int)args[2]);
+		break;
+	case sys_evl_lkl_close:
+		ret = evl_lkl_sys_close((int)args[0]);
+		break;
+	case sys_evl_lkl_ioctl:
+		ret = evl_lkl_sys_ioctl((int)args[0],
+					(unsigned int)args[1],
+					args[2]);
+		break;
+	case sys_evl_lkl_read:
+		ret = evl_lkl_sys_read((int)args[0],
+				       (char __user *)args[1],
+				       (size_t)args[2]);
+		break;
+	case sys_evl_lkl_write:
+		ret = evl_lkl_sys_write((int)args[0],
+					(const char __user *)args[1],
+					(size_t)args[2]);
+		break;
+	case sys_evl_lkl_fcntl:
+		ret = evl_lkl_sys_fcntl((int)args[0],
+					(unsigned int)args[1],
+					args[2]);
+		break;
+	case sys_evl_lkl_dup:
+		ret = evl_lkl_sys_dup((int)args[0],
+				      (int)args[1],
+				      (int)args[2]);
+		break;
+	case sys_evl_lkl_mmap:
+		ret = evl_lkl_sys_mmap_shm((int)args[0],
+					   (size_t)args[1],
+					   (__u64 __user *)args[2]);
+		break;
 	default:
 		BUG();
 	}
@@ -260,6 +306,13 @@ static bool handle_vdso_fallback(struct pt_regs *regs, unsigned int nr,
 	return true;
 }
 
+static inline bool force_inband_call(bool is_evlsc, unsigned int scno)
+{
+	return is_evlsc && (scno == sys_evl_ifunctl ||
+			    (scno >= sys_evl_lkl_open &&
+			     scno <= sys_evl_lkl_mmap));
+}
+
 static int do_oob_syscall(struct irq_stage *stage, struct pt_regs *regs,
 			unsigned int scno, unsigned long *args, bool is_evlsc)
 {
@@ -273,6 +326,14 @@ static int do_oob_syscall(struct irq_stage *stage, struct pt_regs *regs,
 		printk(EVL_WARNING "invalid out-of-band syscall <%#x>\n", scno);
 		goto bad_syscall;
 	}
+
+	/*
+	 * In-band trusted domain syscalls (lkl_open/close/ioctl/...) may be
+	 * invoked before a thread attaches to EVL (e.g. evl_init() and
+	 * evl_attach_self()). Propagate straight to do_inband_syscall().
+	 */
+	if (stage != &oob_stage && force_inband_call(is_evlsc, scno))
+		return __EVL_SYSCALL_PROPAGATE;
 
 	/*
 	 * Only attached threads may issue oob syscalls. The in-band
@@ -365,9 +426,55 @@ bad_syscall:
 	return __EVL_SYSCALL_STOP;
 }
 
-static inline bool force_inband_call(bool is_evlsc, unsigned int scno)
+static bool maybe_handle_tagged_lkl_syscall(struct pt_regs *regs,
+					    unsigned int scno,
+					    unsigned long *args)
 {
-	return is_evlsc && scno == sys_evl_ifunctl;
+	int fd = (int)args[0];
+	long ret;
+	int error;
+
+	if (!evl_is_lkl_fd(fd))
+		return false;
+
+	switch (scno) {
+	case __NR_read:
+		ret = evl_lkl_sys_read(fd, (char __user *)args[1],
+				       (size_t)args[2]);
+		break;
+	case __NR_write:
+		ret = evl_lkl_sys_write(fd, (const char __user *)args[1],
+					(size_t)args[2]);
+		break;
+	case __NR_ioctl:
+		ret = evl_lkl_sys_ioctl(fd, (unsigned int)args[1], args[2]);
+		break;
+	case __NR_fcntl:
+		ret = evl_lkl_sys_fcntl(fd, (unsigned int)args[1], args[2]);
+		break;
+	case __NR_close:
+		ret = evl_lkl_sys_close(fd);
+		break;
+	case __NR_dup:
+		ret = evl_lkl_sys_dup(fd, -1, 0);
+		break;
+	case __NR_dup2:
+		ret = evl_lkl_sys_dup(fd, (int)args[1], 0);
+		break;
+	case __NR_dup3:
+		if (fd == (int)args[1]) {
+			ret = -EINVAL;
+			break;
+		}
+		ret = evl_lkl_sys_dup(fd, (int)args[1], (int)args[2]);
+		break;
+	default:
+		return false;
+	}
+
+	error = IS_ERR_VALUE(ret) ? ret : 0;
+	syscall_set_return_value(current, regs, error, ret);
+	return true;
 }
 
 static int do_inband_syscall(struct pt_regs *regs, unsigned int scno,
@@ -392,9 +499,12 @@ static int do_inband_syscall(struct pt_regs *regs, unsigned int scno,
 		evl_propagate_schedparam_change(curr);
 	}
 
-	/* Propagate in-band syscalls. */
-	if (!is_evlsc)
+	/* Propagate in-band syscalls unless targeting a tagged LKL fd. */
+	if (!is_evlsc) {
+		if (maybe_handle_tagged_lkl_syscall(regs, scno, args))
+			return __EVL_SYSCALL_STOP;
 		return __EVL_SYSCALL_PROPAGATE;
+	}
 
 	trace_evl_inband_sysentry(scno);
 

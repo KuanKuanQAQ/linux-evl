@@ -809,30 +809,9 @@ static const struct file_operations netdev_fops = {
 
 static int dev_allocfd(struct net_device *dev)
 {
-	struct file *filp;
-	int ret, fd;
-
-	filp = anon_inode_getfile("[evl-netdev]", &netdev_fops,
-				dev, O_RDWR|O_CLOEXEC);
-	if (IS_ERR(filp))
-		return PTR_ERR(filp);
-
-	fd = get_unused_fd_flags(O_RDWR|O_CLOEXEC);
-	if (fd < 0) {
-		ret = fd;
-		goto fail;
-	}
-
 	/* The caller forwarded us a reference to @dev. */
-	filp->private_data = dev;
-
-	fd_install(fd, filp);
-
-	return fd;
-fail:
-	filp_close(filp, current->files);
-
-	return ret;
+	return evl_lkl_install_anon_file("[evl-netdev]", &netdev_fops,
+					 dev, O_RDWR | O_CLOEXEC, NULL);
 }
 
 int evl_net_dev_allocfd(struct net *net, const char *devname)

@@ -13,6 +13,7 @@
  * defines it.
  */
 struct evl_scope { };
+struct evl_lkl_proc_files;
 
 struct oob_mm_state {
 	/* EVL_MM_*_BIT */
@@ -31,6 +32,8 @@ struct oob_mm_state {
 	hard_spinlock_t lock;
 	/* Scope of process-private elements. */
 	struct evl_scope scope;
+	/* Per-process trusted LKL fd table mirror (allocated in EVL heap). */
+	struct evl_lkl_proc_files *lkl_pfiles;
 };
 
 static inline void init_oob_mm_state(struct oob_mm_state *state)
@@ -40,6 +43,7 @@ static inline void init_oob_mm_state(struct oob_mm_state *state)
 	 * later on, only for threads bound to the core.
 	 */
 	state->flags = 0;
+	state->lkl_pfiles = NULL;
 }
 
 #endif /* !_ASM_GENERIC_EVL_MM_INFO_H */

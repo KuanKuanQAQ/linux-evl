@@ -148,6 +148,10 @@ static __init int init_core(void)
 		evl_mem_seal_boot_alloc();
 	}
 
+	ret = evl_factory_complete_lkl_boot();
+	if (ret)
+		goto cleanup_lkl;
+
 	/*
 	 * Eventually, bootstrap anything which may require factory
 	 * services.

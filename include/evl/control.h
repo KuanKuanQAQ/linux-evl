@@ -53,6 +53,7 @@ void evl_publish_runstate(void);
 void evl_control_publish_factory(void);
 int evl_control_start(void);
 int evl_control_stop(void);
+long evl_control_schedctl_ro(unsigned long arg);
 
 static inline void set_evl_state(enum evl_run_states state)
 {

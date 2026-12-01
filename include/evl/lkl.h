@@ -121,6 +121,30 @@ int lkl_is_running(void);
 long lkl_syscall(long no, long *params);
 int lkl_evl_selftest(unsigned long ram_start, unsigned long ram_end);
 
+/* LKL VFS & per-process fd table entry points (lkl/arch/lkl/kernel/evl_vfs.c) */
+typedef void (*lkl_evl_release_cb_t)(u64 domain_cookie);
+int lkl_evl_vfs_init(lkl_evl_release_cb_t release_cb);
+int lkl_evl_node_register(const char *relpath, unsigned int mode,
+			  u64 node_token, int *minor_out);
+int lkl_evl_node_unregister(const char *relpath, int minor);
+int lkl_evl_node_exists(const char *relpath);
+void *lkl_evl_files_alloc(void);
+void lkl_evl_files_put(void *lkl_files);
+int lkl_evl_fd_open(void *lkl_files, const char *path, int flags, int mode,
+		    u64 *node_token_out, unsigned int *fl_out);
+int lkl_evl_fd_bind_cookie(void *lkl_files, unsigned int fd, u64 cookie);
+int lkl_evl_fd_anon(void *lkl_files, const char *name, int flags, u64 cookie,
+		    unsigned int *fl_out);
+int lkl_evl_fd_close(void *lkl_files, unsigned int fd);
+int lkl_evl_fd_dup(void *lkl_files, unsigned int oldfd, int newfd, int flags,
+		   u64 *cookie_out, unsigned int *fl_out);
+long lkl_evl_fd_fcntl(void *lkl_files, unsigned int fd, unsigned int cmd,
+		      unsigned long arg, u64 *dup_cookie_out,
+		      unsigned int *fl_out);
+
+/* Callback invoked by LKL __fput() on last file reference drop (factory_lkl.c) */
+void evl_lkl_on_file_release(u64 domain_cookie);
+
 /* x86_64 non-local jump & 64KB stack-switch helpers (kernel/evl/lkl_jmpbuf.S) */
 void evl_lkl_jmp_buf_set(struct lkl_jmp_buf *jmpb, void (*f)(void));
 int evl_lkl_setjmp(struct lkl_jmp_buf *jmpb) __attribute__((returns_twice));
@@ -132,9 +156,16 @@ void evl_lkl_call_on_stack(void *stack_top, struct lkl_jmp_buf *exit_jb,
 int lkl_printf(const char *fmt, ...);
 void lkl_bug(const char *fmt, ...);
 
-/* EVL LKL bootstrap and teardown (kernel/evl/lkl_host.c). */
+/* EVL LKL bootstrap, runtime RPC gate, and private heap (kernel/evl/lkl_host.c). */
 int evl_lkl_init(void);
 int evl_lkl_cleanup(void);
 bool evl_lkl_is_parked(void);
+bool evl_lkl_is_ready(void);
+long evl_lkl_exec_in_host0(long (*fn)(void *), void *arg);
+long evl_lkl_exec_in_host0_collect(long (*fn)(void *), void *arg,
+				   void (*collect_locked)(void *),
+				   void *collect_ctx);
+void *evl_lkl_zalloc(size_t size);
+void evl_lkl_free(void *ptr);
 
 #endif /* !_EVL_LKL_H */

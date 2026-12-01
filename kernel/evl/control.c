@@ -155,13 +155,15 @@ void evl_flush_oob_mm(struct oob_mm_state *p)
 	 * no active out-of-band state will escape this cleanup work
 	 * on test_and_clear_bit().
 	 */
-	if (test_and_clear_bit(EVL_MM_ACTIVE_BIT, &p->flags))
+	if (test_and_clear_bit(EVL_MM_ACTIVE_BIT, &p->flags)) {
+		evl_lkl_cleanup_proc_files(p);
 		evl_destroy_wait(&p->ptrace_wait);
+	}
 }
 
 #ifdef CONFIG_EVL_SCHED_QUOTA
 
-static int do_quota_control(const struct evl_sched_ctlreq *ctl)
+static int do_quota_control(const struct evl_sched_ctlreq *ctl, bool readonly)
 {
 	union evl_sched_ctlparam param, __user *u_ctlp;
 	union evl_sched_ctlinfo info, __user *u_infp;
@@ -172,6 +174,9 @@ static int do_quota_control(const struct evl_sched_ctlreq *ctl)
 				sizeof(param.quota));
 	if (ret)
 		return -EFAULT;
+
+	if (readonly && param.quota.op != evl_quota_get)
+		return -EROFS;
 
 	/* doc 30: only EVL threads may change the quota groups. */
 	if (param.quota.op != evl_quota_get && !evl_may_control())
@@ -195,7 +200,7 @@ static int do_quota_control(const struct evl_sched_ctlreq *ctl)
 
 #else
 
-static int do_quota_control(const struct evl_sched_ctlreq *ctl)
+static int do_quota_control(const struct evl_sched_ctlreq *ctl, bool readonly)
 {
 	return -EOPNOTSUPP;
 }
@@ -204,7 +209,7 @@ static int do_quota_control(const struct evl_sched_ctlreq *ctl)
 
 #ifdef CONFIG_EVL_SCHED_TP
 
-static int do_tp_control(const struct evl_sched_ctlreq *ctl)
+static int do_tp_control(const struct evl_sched_ctlreq *ctl, bool readonly)
 {
 	union evl_sched_ctlparam _param, *param = &_param, __user *u_ctlp;
 	union evl_sched_ctlinfo *info = NULL, __user *u_infp;
@@ -215,6 +220,9 @@ static int do_tp_control(const struct evl_sched_ctlreq *ctl)
 	ret = raw_copy_from_user(&_param.tp, &u_ctlp->tp, sizeof(_param.tp));
 	if (ret)
 		return -EFAULT;
+
+	if (readonly && _param.tp.op != evl_tp_get)
+		return -EROFS;
 
 	/* doc 30: only EVL threads may change the TP schedule. */
 	if (_param.tp.op != evl_tp_get && !evl_may_control())
@@ -274,29 +282,40 @@ out:
 
 #else
 
-static int do_tp_control(const struct evl_sched_ctlreq *ctl)
+static int do_tp_control(const struct evl_sched_ctlreq *ctl, bool readonly)
 {
 	return -EOPNOTSUPP;
 }
 
 #endif
 
-static int do_sched_control(const struct evl_sched_ctlreq *ctl)
+static int do_sched_control(const struct evl_sched_ctlreq *ctl, bool readonly)
 {
 	int ret;
 
 	switch (ctl->policy) {
 	case SCHED_QUOTA:
-		ret = do_quota_control(ctl);
+		ret = do_quota_control(ctl, readonly);
 		break;
 	case SCHED_TP:
-		ret = do_tp_control(ctl);
+		ret = do_tp_control(ctl, readonly);
 		break;
 	default:
-		return -EINVAL;
+		return readonly ? -EROFS : -EINVAL;
 	}
 
 	return ret;
+}
+
+/* Single-fetch read-only SCHEDCTL entry point for host evl_rofs. */
+long evl_control_schedctl_ro(unsigned long arg)
+{
+	struct evl_sched_ctlreq ctl, __user *u_ctl = (typeof(u_ctl))arg;
+
+	if (raw_copy_from_user(&ctl, u_ctl, sizeof(ctl)))
+		return -EFAULT;
+
+	return do_sched_control(&ctl, true);
 }
 
 static int do_cpu_state(struct evl_cpu_state *cpst)
@@ -333,7 +352,7 @@ static long control_common_ioctl(struct file *filp, unsigned int cmd,
 		ret = raw_copy_from_user(&ctl, u_ctl, sizeof(ctl));
 		if (ret)
 			return -EFAULT;
-		ret = do_sched_control(&ctl);
+		ret = do_sched_control(&ctl, false);
 		break;
 	case EVL_CTLIOC_GET_CPUSTATE:
 		u_cpst = (typeof(u_cpst))arg;

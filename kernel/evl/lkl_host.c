@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/jiffies.h>
 #include <linux/err.h>
+#include <linux/mutex.h>
 #include <linux/string.h>
 #include <evl/assert.h>
 #include <evl/clock.h>
@@ -83,10 +84,39 @@ static struct evl_lkl_pool lkl_pool;
 
 static bool lkl_booting;
 static bool lkl_parked;
+static bool lkl_ready;
 
 bool evl_lkl_is_parked(void)
 {
 	return READ_ONCE(lkl_parked);
+}
+
+bool evl_lkl_is_ready(void)
+{
+	return READ_ONCE(lkl_ready) && !READ_ONCE(lkl_parked) &&
+	       lkl_is_running();
+}
+
+void *evl_lkl_zalloc(size_t size)
+{
+	void *p;
+
+	if (!lkl_heap_initialized || !size)
+		return NULL;
+
+	p = evl_alloc_chunk(&evl_lkl_heap, size);
+	if (p)
+		memset(p, 0, size);
+
+	return p;
+}
+
+void evl_lkl_free(void *ptr)
+{
+	if (!ptr || !lkl_heap_initialized)
+		return;
+
+	evl_free_chunk(&evl_lkl_heap, ptr);
 }
 
 /* ------------------------------------------------ OOB Print & Panic */
@@ -959,6 +989,7 @@ out_sems:
 enum evl_lkl_boot_cmd {
 	EVL_LKL_BOOT_CMD_NONE = 0,
 	EVL_LKL_BOOT_CMD_START,
+	EVL_LKL_BOOT_CMD_EXEC,
 	EVL_LKL_BOOT_CMD_HALT,
 };
 
@@ -972,6 +1003,11 @@ static enum evl_lkl_boot_cmd lkl_boot_cmd;
 static int lkl_boot_result;
 static struct completion lkl_boot_done;
 static struct evl_inband_notify lkl_boot_done_notify;
+
+static DEFINE_MUTEX(lkl_exec_mutex);
+static long (*lkl_exec_fn)(void *);
+static void *lkl_exec_arg;
+static long lkl_exec_result;
 
 static void evl_lkl_do_start_on_stack(void *unused)
 {
@@ -992,6 +1028,13 @@ static void evl_lkl_do_start_on_stack(void *unused)
 		return;
 	}
 
+	ret = lkl_evl_vfs_init(evl_lkl_on_file_release);
+	if (ret) {
+		printk(EVL_ERR "lkl_evl_vfs_init() failed (%d)\n", ret);
+		lkl_boot_result = ret;
+		return;
+	}
+
 	if (lkl_selftest_arg) {
 		ret = evl_lkl_run_selftests();
 		if (ret) {
@@ -1001,6 +1044,14 @@ static void evl_lkl_do_start_on_stack(void *unused)
 	}
 
 	lkl_boot_result = 0;
+}
+
+static void evl_lkl_do_exec_on_stack(void *unused)
+{
+	long (*fn)(void *) = READ_ONCE(lkl_exec_fn);
+	void *arg = READ_ONCE(lkl_exec_arg);
+
+	WRITE_ONCE(lkl_exec_result, fn ? fn(arg) : -EINVAL);
 }
 
 static void evl_lkl_do_halt_on_stack(void *unused)
@@ -1036,6 +1087,17 @@ static void evl_lkl_boot_worker_main(void *unused)
 				BUG();
 			}
 			evl_inband_notify_post(&lkl_boot_done_notify);
+		} else if (cmd == EVL_LKL_BOOT_CMD_EXEC) {
+			evl_lkl_call_on_stack(lkl_boot_stack_top,
+					      &lkl_boot_exit_jb,
+					      evl_lkl_do_exec_on_stack,
+					      NULL);
+			if (unlikely(READ_ONCE(*(u64 *)lkl_boot_stack_base) !=
+				     EVL_LKL_STACK_CANARY)) {
+				printk(EVL_ERR "LKL boot stack canary corrupted\n");
+				BUG();
+			}
+			evl_inband_notify_post(&lkl_boot_done_notify);
 		} else if (cmd == EVL_LKL_BOOT_CMD_HALT) {
 			evl_lkl_call_on_stack(lkl_boot_stack_top,
 					      &lkl_boot_exit_jb,
@@ -1045,6 +1107,47 @@ static void evl_lkl_boot_worker_main(void *unused)
 			break;
 		}
 	}
+}
+
+long evl_lkl_exec_in_host0_collect(long (*fn)(void *), void *arg,
+				   void (*collect_locked)(void *),
+				   void *collect_ctx)
+{
+	long ret;
+
+	inband_context_only();
+
+	if (!fn)
+		return -EINVAL;
+
+	mutex_lock(&lkl_exec_mutex);
+	if (!evl_lkl_is_ready()) {
+		mutex_unlock(&lkl_exec_mutex);
+		return -ENODEV;
+	}
+
+	WRITE_ONCE(lkl_exec_fn, fn);
+	WRITE_ONCE(lkl_exec_arg, arg);
+	WRITE_ONCE(lkl_exec_result, -EIO);
+	reinit_completion(&lkl_boot_done);
+	WRITE_ONCE(lkl_boot_cmd, EVL_LKL_BOOT_CMD_EXEC);
+	evl_up(&lkl_boot_cmd_sem);
+
+	wait_for_completion(&lkl_boot_done);
+	evl_inband_notify_drain(&lkl_boot_done_notify);
+	ret = READ_ONCE(lkl_exec_result);
+	WRITE_ONCE(lkl_exec_fn, NULL);
+	WRITE_ONCE(lkl_exec_arg, NULL);
+	if (collect_locked)
+		collect_locked(collect_ctx);
+	mutex_unlock(&lkl_exec_mutex);
+
+	return ret;
+}
+
+long evl_lkl_exec_in_host0(long (*fn)(void *), void *arg)
+{
+	return evl_lkl_exec_in_host0_collect(fn, arg, NULL, NULL);
 }
 
 /* ------------------------------------------------ Public Init & Rollback */
@@ -1112,6 +1215,8 @@ int evl_lkl_cleanup(void)
 	}
 
 	/* R1: Ask evl-lkl-boot to run lkl_sys_halt() + lkl_cleanup() if running */
+	mutex_lock(&lkl_exec_mutex);
+	WRITE_ONCE(lkl_ready, false);
 	if (lkl_boot_kthread_started && lkl_is_running()) {
 		reinit_completion(&lkl_boot_done);
 		WRITE_ONCE(lkl_boot_cmd, EVL_LKL_BOOT_CMD_HALT);
@@ -1120,12 +1225,14 @@ int evl_lkl_cleanup(void)
 					msecs_to_jiffies(EVL_LKL_BOOT_TIMEOUT_MS));
 		if (timeout == 0) {
 			WRITE_ONCE(lkl_parked, true);
+			mutex_unlock(&lkl_exec_mutex);
 			printk(EVL_ERR "LKL halt timed out after %u ms; leaving LKL and EVL core parked to prevent UAF\n",
 			       EVL_LKL_BOOT_TIMEOUT_MS);
 			return -ETIMEDOUT;
 		}
 		evl_inband_notify_drain(&lkl_boot_done_notify);
 	}
+	mutex_unlock(&lkl_exec_mutex);
 
 	/*
 	 * Disarm all timers (non-blocking) and confirm every pool worker and
@@ -1332,6 +1439,8 @@ int __init evl_lkl_init(void)
 		ret = lkl_boot_result;
 		goto fail;
 	}
+
+	WRITE_ONCE(lkl_ready, true);
 
 	/* Selftest helpers are no longer needed once boot selftest finishes */
 	evl_lkl_stop_test_helpers();

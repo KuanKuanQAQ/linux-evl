@@ -21,31 +21,19 @@
 #include <evl/poll.h>
 
 /*
- * evl_get_file - Get an oob-enabled file by descriptor.
- * @fd	the file descriptor
+ * evl_get_file - Get an oob-enabled file by trusted LKL descriptor.
+ * @fd	the tagged LKL file descriptor (EVL_LKL_FD_TAG | raw_lkl_fd)
  *
- * Performs a lookup by file descriptor on the current file table. If
- * an oob-enabled file is found, a reference is taken on it before
- * returning the EVL file pointer.
- *
- * Dovetail enables fget() for oob callers, so this routine may be
- * called from any stage.
+ * Strictly resolves descriptors issued by the trusted LKL VFS instance
+ * via the caller's per-process trusted table (oob_mm->lkl_pfiles),
+ * never consulting the untrusted host Linux files_struct.
  */
 struct evl_file *evl_get_file(unsigned int fd)
 {
-	struct evl_file *efilp;
-	CLASS(fd, f)(fd);
-
-	if (unlikely(fd_empty(f)))
+	if (unlikely(!evl_is_lkl_fd((int)fd)))
 		return NULL;
 
-	efilp = fd_file(f)->f_oob_state.data;
-	if (unlikely(!efilp))
-		return NULL;
-
-	evl_get_fileref(efilp);
-
-	return efilp;
+	return evl_lkl_get_file(fd & EVL_LKL_FD_MASK);
 }
 EXPORT_SYMBOL_GPL(evl_get_file);
 

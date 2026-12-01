@@ -747,51 +747,30 @@ static const struct file_operations timerfd_fops = {
 static int new_timerfd(struct evl_clock *clock)
 {
 	struct evl_timerfd *timerfd;
-	struct file *filp;
-	int ret, fd;
+	int fd;
 
 	timerfd = kzalloc(sizeof(*timerfd), GFP_KERNEL);
 	if (timerfd == NULL)
 		return -ENOMEM;
 
-	filp = anon_inode_getfile("[evl-timerfd]", &timerfd_fops,
-				timerfd, O_RDWR|O_CLOEXEC);
-	if (IS_ERR(filp)) {
-		kfree(timerfd);
-		return PTR_ERR(filp);
-	}
-
-	/*
-	 * From that point, timerfd_release() might be called for
-	 * cleaning up on error via filp_close(). So initialize
-	 * everything we need for a graceful cleanup.
-	 */
 	evl_get_element(&clock->element);
 	evl_init_timer_on_rq(&timerfd->timer, clock, timerfd_handler,
 			NULL, EVL_TIMER_UGRAVITY);
 	evl_init_wait(&timerfd->readers, clock, EVL_WAIT_PRIO);
 	evl_init_poll_head(&timerfd->poll_head);
 
-	ret = evl_open_file(&timerfd->efile, filp);
-	if (ret)
-		goto fail_open;
-
-	fd = get_unused_fd_flags(O_RDWR|O_CLOEXEC);
+	fd = evl_lkl_install_anon_file("[evl-timerfd]", &timerfd_fops,
+				       timerfd, O_RDWR | O_CLOEXEC,
+				       &timerfd->efile);
 	if (fd < 0) {
-		ret = fd;
-		goto fail_getfd;
+		evl_stop_timer(&timerfd->timer);
+		evl_destroy_wait(&timerfd->readers);
+		evl_put_element(&clock->element);
+		kfree(timerfd);
+		return fd;
 	}
 
-	fd_install(fd, filp);
-
 	return fd;
-
-fail_getfd:
-	evl_release_file(&timerfd->efile);
-fail_open:
-	filp_close(filp, current->files);
-
-	return ret;
 }
 
 static long clock_common_ioctl(struct evl_clock *clock,

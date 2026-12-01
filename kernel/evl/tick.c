@@ -17,36 +17,10 @@
 
 static DEFINE_PER_CPU(struct clock_proxy_device *, proxy_device);
 
-/* The clockevent callbacks run on the owner CPU with in-band IRQs off. */
-static int inband_timer_gate(ktime_t expires)
-{
-	struct evl_rq *rq = this_evl_rq();
-	struct evl_timer *timer = &rq->inband_timer;
-	unsigned long flags;
-
-	if (unlikely(expires < 0))
-		return -ETIME;
-
-	/*
-	 * Publish the deadline and claim the first check in one operation.
-	 * An OOB interrupt may complete a check at any point in this path.
-	 * Only the caller replacing DISARMED needs to touch the timer queue.
-	 */
-	if (atomic64_xchg(&rq->inband_expires, expires) != EVL_INBAND_TIMER_DISARMED)
-		return 0;
-
-	raw_spin_lock_irqsave(&timer->base->lock, flags);
-	evl_queue_inband_check(timer, evl_read_clock(timer->clock));
-	trace_evl_timer_start(timer, evl_tdate(timer), EVL_INFINITE);
-	evl_program_local_tick(timer->clock);
-	raw_spin_unlock_irqrestore(&timer->base->lock, flags);
-	return 0;
-}
-
 static int proxy_set_next_ktime(ktime_t expires,
 				struct clock_event_device *proxy_dev)
 {
-	return inband_timer_gate(expires);
+	return evl_inband_timer_gate(expires);
 }
 
 static int proxy_set_next_event(unsigned long delay,
@@ -54,15 +28,15 @@ static int proxy_set_next_event(unsigned long delay,
 {
 	ktime_t expires;
 
-	expires = ktime_add_ns(ktime_get(),
-			clockevent_delta2ns(delay, proxy_dev)); //这里调用了linux的函数，但是不需要修改，因为这个函数是不可信域的函数，inband_timer_gate才是进入可信域的函数
+	/* Convert the Linux clockevent delay before entering the EVL gate. */
+	expires = ktime_add_ns(ktime_get(), clockevent_delta2ns(delay, proxy_dev));
 
-	return inband_timer_gate(expires);
+	return evl_inband_timer_gate(expires);
 }
 
 static int proxy_set_oneshot_stopped(struct clock_event_device *proxy_dev)
 {
-	return inband_timer_gate(KTIME_MAX);
+	return evl_inband_timer_gate(KTIME_MAX);
 }
 
 static int proxy_set_oneshot(struct clock_event_device *proxy_dev)
@@ -112,6 +86,7 @@ static irqreturn_t clock_ipi_handler(int irq, void *dev_id)
 static void setup_proxy(struct clock_proxy_device *dev)
 {
 	struct clock_event_device *proxy_dev = &dev->proxy_device;
+	struct evl_rq *rq = this_evl_rq();
 
 	dev->handle_oob_event = evl_core_tick;
 	proxy_dev->features |= CLOCK_EVT_FEAT_KTIME;
@@ -125,7 +100,7 @@ static void setup_proxy(struct clock_proxy_device *dev)
 	/*
 	 * Keep Linux's oneshot state transitions on the proxy device:
 	 * proxy_set_oneshot() reports success without changing the shared
-	 * hardware device. Linux's stopped intent is tracked by inband_expires.
+	 * hardware device. Stopping the in-band tick goes through the same gate.
 	 */
 	if (proxy_dev->set_state_oneshot_stopped)
 		proxy_dev->set_state_oneshot_stopped = proxy_set_oneshot_stopped;
@@ -140,7 +115,8 @@ static void setup_proxy(struct clock_proxy_device *dev)
 	if (proxy_dev->broadcast)
 		proxy_dev->broadcast = proxy_unexpected_broadcast;
 
-	atomic64_set(&this_evl_rq()->inband_expires, EVL_INBAND_TIMER_DISARMED);
+	rq->inband_prev = EVL_INBAND_TIME_UNSET;
+	atomic64_set(&rq->inband_buffer, EVL_INBAND_TIME_UNSET);
 	__this_cpu_write(proxy_device, dev);
 }
 

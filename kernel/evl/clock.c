@@ -15,6 +15,7 @@
 #include <linux/timex.h>
 #include <linux/kconfig.h>
 #include <linux/clocksource.h>
+#include <linux/overflow.h>
 #include <linux/bitmap.h>
 #include <linux/sched/signal.h>
 #include <linux/mutex.h>
@@ -281,21 +282,84 @@ static inline bool timer_needs_enqueuing(struct evl_timer *timer)
 			EVL_TIMER_RUNNING);
 }
 
-/* The local OOB tick has already dequeued the check under the base lock. */
-static void check_inband_timer(struct evl_rq *rq, ktime_t now)
+/* Local monotonic base locked. Queue the exact clockevent/control date. */
+static void queue_inband_oneshot(struct evl_timer *timer, ktime_t expires)
 {
-	ktime_t expires = atomic64_read(&rq->inband_expires);
+	evl_tdate(timer) = expires;
+	timer->status &= ~EVL_TIMER_FIRED;
+	timer->status |= EVL_TIMER_RUNNING;
+	evl_enqueue_timer(timer, &timer->base->q);
+	trace_evl_timer_start(timer, expires, EVL_INFINITE);
+}
 
-	if (expires != KTIME_MAX) {
-		if (expires > now) {
-			evl_queue_inband_check(&rq->inband_timer, now);
-			return;
-		}
-		rq->local_flags |= RQ_TPROXY;
+static void set_inband_deadline(struct evl_rq *rq, ktime_t expires)
+{
+	evl_timer_deactivate(&rq->inband_timer);
+	if (expires != KTIME_MAX)
+		queue_inband_oneshot(&rq->inband_timer, expires);
+}
+
+/* The proxy clockevent callbacks run on the owner CPU with in-band IRQs off. */
+int evl_inband_timer_gate(ktime_t expires)
+{
+	const ktime_t window = (ktime_t)CONFIG_EVL_INBAND_TIMER_INTERVAL_US *
+		NSEC_PER_USEC;
+	struct evl_rq *rq = this_evl_rq();
+	struct evl_timer *control = &rq->inband_control;
+	struct evl_timerbase *base = control->base;
+	ktime_t prev = rq->inband_prev;
+	ktime_t now, end, buffered;
+	unsigned long flags;
+	bool direct;
+
+	if (unlikely(expires < 0))
+		return -ETIME;
+
+	if (check_add_overflow(prev, window, &end))
+		end = KTIME_MAX;
+	/*
+	 * Only this CPU's in-band gate publishes requests. Its OOB control
+	 * tick can preempt us and empty the buffer, but cannot refill it.
+	 * Replace a pending request only while its control still owns it.
+	 */
+	buffered = atomic64_read(&rq->inband_buffer);
+	if (buffered != EVL_INBAND_TIME_UNSET &&
+	    evl_read_clock(control->clock) <= end &&
+	    atomic64_try_cmpxchg_relaxed(&rq->inband_buffer, &buffered, expires))
+		return 0;
+
+	raw_spin_lock_irqsave(&base->lock, flags);
+	now = evl_read_clock(control->clock);
+	/* At the boundary, a control that fired first closed the window. */
+	direct = prev == EVL_INBAND_TIME_UNSET || now > end ||
+		(now == end && (control->status & EVL_TIMER_FIRED));
+	if (direct) {
+		/* A late control must never overwrite this newer request. */
+		evl_timer_deactivate(control);
+		atomic64_set(&rq->inband_buffer, EVL_INBAND_TIME_UNSET);
+		set_inband_deadline(rq, expires);
+	} else {
+		atomic64_set(&rq->inband_buffer, expires);
+		if (!evl_timer_is_running(control))
+			queue_inband_oneshot(control, end);
 	}
+	evl_program_local_tick(control->clock);
+	raw_spin_unlock_irqrestore(&base->lock, flags);
+	if (direct)
+		rq->inband_prev = now;
+	return 0;
+}
 
-	rq->inband_timer.status &= ~EVL_TIMER_RUNNING;
-	atomic64_set(&rq->inband_expires, EVL_INBAND_TIMER_DISARMED);
+/* The tick loop calls one-shot handlers with hard IRQs off and the base unlocked. */
+void evl_inband_control_tick(struct evl_timer *control)
+{
+	struct evl_rq *rq = evl_get_timer_rq(control);
+
+	raw_spin_lock(&control->base->lock);
+	set_inband_deadline(rq, atomic64_read(&rq->inband_buffer));
+	atomic64_set(&rq->inband_buffer, EVL_INBAND_TIME_UNSET);
+	control->status &= ~EVL_TIMER_RUNNING;
+	raw_spin_unlock(&control->base->lock);
 }
 
 /* hard irqs off */
@@ -338,7 +402,8 @@ static void do_clock_tick(struct evl_clock *clock, struct evl_timerbase *tmb)
 		 * of the core tick interrupt.
 		 */
 		if (unlikely(timer == &rq->inband_timer)) {
-			check_inband_timer(rq, now);
+			timer->status &= ~EVL_TIMER_RUNNING;
+			rq->local_flags |= RQ_TPROXY;
 			continue;
 		}
 

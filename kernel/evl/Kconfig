@@ -42,14 +42,14 @@ config EVL_TIMER_SCALABLE
 	bool
 
 config EVL_INBAND_TIMER_INTERVAL_US
-	int "In-band timer check interval (microseconds)"
+	int "In-band timer write window (microseconds)"
 	range 1 2147483647
 	default 1000
 	help
-	  While Linux has an outstanding tick request, EVL checks its
-	  latest deadline at this interval. A longer interval reduces
-	  hardware interrupts but can delay in-band timer delivery.
-	  Out-of-band scheduling may defer a check further.
+	  The first Linux request directly programs its in-band timer.
+	  Further requests within this interval are buffered. A one-shot
+	  control timer applies the latest buffered request at the end
+	  of the window measured from the direct write.
 
 config EVL_LKL
 	bool "Statically embed the complete LKL kernel"
